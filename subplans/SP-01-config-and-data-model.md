@@ -6,7 +6,7 @@
 | **Milestones** | M5 (config half) |
 | **Depends on** | SP-00 |
 | **Blocks** | SP-02 … SP-10 |
-| **Status** | ☐ Not started |
+| **Status** | ✅ Done (2026-12-16) — see tracking.md LOG |
 
 ## Goal
 Freeze the shared vocabulary of the whole app: `models.py` dataclasses/enums (the contract every other module consumes) and `config.py` (XDG JSON config with load/save/import/export/reset). Pure stdlib, no Qt.

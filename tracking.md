@@ -96,3 +96,17 @@
 - **Did:** `git init -b main`, identity `paoloinverse <62485162+paoloinverse@users.noreply.github.com>`, rebased the SP-00 commit onto the remote `Initial commit`, pushed `3c5f0cd`.
 - **Sandbox quirks for git:** curl `-o` must write to a workspace-relative path (python tool cannot read `/tmp`); shell blocks `rm`/`mount` words and command substitution in curl commands.
 - **STATE:** SP-00 DONE (pushed `3c5f0cd`) · SP-01 NEXT · M1..M9: 0/9 · tests: 10 passed
+
+### 2026-12-16 · SP-01 · Config & data model — DONE
+
+- **Did:** implemented `src/hf_analyst/models.py` (4 enums as `(str, Enum)`; frozen `MountInfo`/`SymlinkHop`/`BlobRef`/`FileEntry`; mutable `SymlinkChain` (plain class + `__slots__`, custom `__eq__`), `ModelEntry`, `CacheScan`) and `src/hf_analyst/config.py` (`Config` dataclass, `config_dir()`/`config_path()`, tolerant `from_dict`, backup-on-corrupt `load`, atomic `save`, `validate()`, `tier_for()`, `import_json`/`export_json`, `reset()`, `ConfigWriteError(OSError)`). Tests: `tests/test_models.py` (24) + `tests/test_config.py` (29).
+- **Acceptance:** `pytest tests/test_models.py tests/test_config.py -q` → **53 passed**; full suite → **63 passed**. `python -c "from hf_analyst import models, config"` headless OK — no Qt/hf_hub imports in either module (verified via grep + `sys.modules` check). Round-trip `Config.from_dict(Config().to_dict()) == Config()` ✓. Corrupt-file test leaves `config.json.bak-<ts>` and defaults ✓. `CacheScan.to_json()/from_json()` full-population round-trip ✓ (Paths→str, datetimes ISO 8601).
+- **Contract details to remember for SP-02+:**
+  - `ModelEntry.from_dirname` splits on the FIRST `--` only (`models--meta-llama--Llama-3--8B` → org `meta-llama`, name `Llama-3--8B`); raises `ValueError` otherwise. `.dirname` and `.repo_id` auto-sync in `__post_init__`.
+  - `SymlinkChain.label`: `"Real file"` / `"1-hop"` / `"Cascaded (N-hop)"` (covers N=2) / `"Broken"` / `"Loop"` / `"Denied"`, driven by `status`; `hop_count = len(hops)`.
+  - Config JSON schema (exact keys, `save()` writes indent=2 + sort_keys): `version`(int,=1), `cache_root_override`, `hot_storage_path`, `cold_storage_path`, `last_custom_move_dir` (str|null), `default_move_style` (`"symlink"`|`"prune"`), `window_geometry`, `window_state` (opaque base64 str|null — SP-06 converts to QByteArray), `column_widths`(list[int]), `window_splitter_sizes`(list[int]).
+  - `tier_for(path)`: checks the path as-given first, then its symlink-resolved target; deeper base wins, ties → own location. Covers the Move & Symlink case (cache-root link → cold target ⇒ COLD).
+- **ADL-12:** `size_exclusive` is a derived *property* (`size_logical - size_shared`), not a constructor field — one source of truth for the delete/move engines' shared-blob safety. Everything else in the 00-index contract kept as specified; new fields later get defaults + an ADL entry, no renames.
+- **ADL-13:** `Config.extra` (unknown keys) and `load_warnings` are runtime bookkeeping: excluded from JSON equality (`compare=False`) but unknown keys ARE re-emitted at top level on save/import so nothing is lost across versions.
+- **Test note:** two initial failures were test bugs (a wrong chain-equality assertion; a validate() expectation about cache-root existence that req. 12 doesn't ask for) — implementation unchanged, tests corrected.
+- **STATE:** SP-00 ✅ · SP-01 ✅ · SP-02 NEXT · M1..M9: 0/9 (M5 config half done) · tests: 63 passed · venv: py3.12.3, PySide6-Essentials 6.12.1, hf_hub 1.33.0, pytest 9.2.0
