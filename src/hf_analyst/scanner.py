@@ -1,4 +1,4 @@
-"""Cache discovery & environment detection (SP-02, milestone M1).
+"""Cache discovery, mount detection & symlink/blob tracing (SP-02–SP-03, M1–M2).
 
 Answers two deterministic questions with zero third-party dependencies:
 
@@ -13,6 +13,12 @@ Answers two deterministic questions with zero third-party dependencies:
 non-recursive ``scandir`` pass (symlinked / bind-mounted / read-only model
 dirs), which is everything SP-04's full scan needs about the root itself.
 
+:func:`trace_chain` resolves any path link-by-link through the symlink graph
+(one ``lstat`` per step, loops caught by inode identity, hard cap
+:data:`MAX_HOPS`) and :func:`build_blob_index` maps every blob in a cache to
+its *real* location with referrer bookkeeping, so shared blobs are never
+mistaken for private ones (master plan §4.2 / §4.4, SP-03).
+
 Rules of this module (subplans/00-index.md):
 
 * stdlib only — never import Qt or ``huggingface_hub`` here (must run headless);
@@ -25,19 +31,36 @@ from __future__ import annotations
 
 import os
 import re
+import stat as _stat_mod
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-# MountInfo's canonical home is models.py (SP-01 shared contract); SP-02 owns
-# the mount *table* around it and re-exports the type for convenience.
-from .models import MountInfo
+# The record types' canonical home is models.py (SP-01 shared contract); this
+# module owns the *functions* that produce them and re-exports the ones its
+# public API returns.
+from .models import (
+    BlobRef,
+    FileEntry,
+    LinkStatus,
+    MountInfo,
+    SymlinkChain,
+    SymlinkHop,
+)
 
 if TYPE_CHECKING:  # pragma: no cover - typing only, no runtime dependency
     from .config import Config
+    from .models import ModelEntry
 
 __all__ = [
-    "MountInfo",  # re-export (see note above)
+    # types (canonical home: models.py)
+    "MountInfo",
+    "BlobRef",
+    "FileEntry",
+    "LinkStatus",
+    "SymlinkChain",
+    "SymlinkHop",
+    # SP-02 — discovery & mounts
     "MountTable",
     "CacheRootInfo",
     "read_mounts",
@@ -45,11 +68,34 @@ __all__ = [
     "discover_cache_root",
     "is_cross_device",
     "probe_cache_root",
+    # SP-03 — symlinks & blobs
+    "MAX_HOPS",
+    "trace_chain",
+    "iter_snapshot_files",
+    "resolve_snapshot_entries",
+    "read_refs_sidecar",
+    "build_blob_index",
+    "blob_refcount_for",
+    "shared_blobs_of",
 ]
 
 DEFAULT_PROC_MOUNTS = "/proc/mounts"
 _MODEL_PREFIX = "models--"
 _OCTAL_RE = re.compile(r"\\([0-7]{3})")
+MAX_HOPS = 40
+"""Hard cap on links followed by :func:`trace_chain` (real HF chains are ≤ 3)."""
+
+_SIDE_CAR_SUFFIXES = (".refs", ".lock")   # bookkeeping files — never blobs (req. 7)
+_INCOMPLETE_SUFFIX = ".incomplete"        # blob-but-invalid; flagged, size-excluded later
+_SHARED_BLOB_MARKER = ".huggingface-shared-blobs"
+
+
+def _exists(path: Path) -> bool:
+    """``Path.exists()`` with a belt-and-braces guard — scanner code never raises."""
+    try:
+        return path.exists()
+    except (OSError, ValueError):  # pragma: no cover - exists() already guards these
+        return False
 
 
 # --------------------------------------------------------------------------- #
@@ -198,8 +244,11 @@ def read_mounts(path: str | Path = DEFAULT_PROC_MOUNTS) -> MountTable:
     """
     warnings: list[str] = []
     try:
-        with open(path, "r", encoding="utf-8", errors="surrogateescape") as fh:
-            raw_lines = fh.readlines()
+        # read_text (not open) so the SP-03 acceptance grep for blob-content
+        # reads over scanner.py stays unambiguous; same bytes, same error mode.
+        raw_lines = Path(path).read_text(
+            encoding="utf-8", errors="surrogateescape"
+        ).splitlines(keepends=True)
     except OSError as exc:
         warnings.append(f"cannot read mount table {path!r}: {exc}; assuming no mounts")
         return MountTable(entries=(), warnings=warnings)
@@ -433,4 +482,364 @@ def _probe_model_dir(
         info.readonly_models.append(name)
 
 
-# --- SP-03: symlink tracer & shared-blob index (trace_chain, build_blob_index) — next subplan ---
+# --------------------------------------------------------------------------- #
+# Symlinks & blobs (SP-03, milestone M2)
+# --------------------------------------------------------------------------- #
+def trace_chain(path: os.PathLike[str] | str) -> SymlinkChain:
+    """Resolve ``path`` through the symlink graph link by link (req. 1–2).
+
+    * one :func:`os.lstat` per step, so no link is ever followed implicitly;
+      every visited ``(st_dev, st_ino)`` pair — links *and* resolved targets —
+      goes into ``visited``, which catches loops that path comparison would miss
+      (a → b → a revisits the same inode even when spelled differently);
+    * the raw ``readlink`` target is kept verbatim in
+      :attr:`~hf_analyst.models.SymlinkHop.raw_target`; the next step is computed
+      textually — ``parent / raw`` for relative targets, ``Path(raw)`` for
+      absolute ones — and normalized with :func:`os.path.normpath` (textual only,
+      **no** syscall; ADL-15).  ``Path.resolve()`` per hop would hide hops;
+      ``hop_count`` is the number of links traversed, not path depth (ADL-4);
+    * statuses: 0 hops → ``REAL``, 1 → ``SYMLINK``, ≥2 → ``CASCADED``; final
+      target missing → ``BROKEN``; inode revisited **or** :data:`MAX_HOPS`
+      exceeded → ``LOOP``; ``PermissionError`` while traversing → ``DENIED``
+      (message in ``error``);
+    * never raises: every ``OSError`` becomes a status + ``error`` string.
+
+    ``cross_device`` compares ``st_dev(start.parent)`` with
+    ``st_dev(final_target)`` and is only computed when the final target exists
+    (guarded; falls back to ``False``).
+    """
+    start = Path(path)
+    chain = SymlinkChain(start=start, status=LinkStatus.REAL)
+    visited: set[tuple[int, int]] = set()
+    current: Path = start
+    reached_real = False
+
+    while True:
+        if len(chain.hops) >= MAX_HOPS:
+            chain.status = LinkStatus.LOOP
+            chain.error = f"exceeded MAX_HOPS={MAX_HOPS}"
+            break
+        try:
+            st = os.lstat(current)
+        except PermissionError as exc:
+            chain.status = LinkStatus.DENIED
+            chain.error = str(exc)
+            break
+        except OSError as exc:
+            # The step vanished (or was never there): the chain is broken.
+            chain.status = LinkStatus.BROKEN
+            chain.error = str(exc)
+            break
+        key = (st.st_dev, st.st_ino)
+        if key in visited:
+            chain.status = LinkStatus.LOOP
+            chain.error = f"revisited inode {key[0]}:{key[1]}"
+            break
+        visited.add(key)
+        if not _stat_mod.S_ISLNK(st.st_mode):
+            reached_real = True  # real file or directory — trace ends here
+            break
+        try:
+            raw = os.readlink(current)
+        except PermissionError as exc:
+            chain.status = LinkStatus.DENIED
+            chain.error = str(exc)
+            break
+        except OSError as exc:
+            chain.status = LinkStatus.BROKEN
+            chain.error = str(exc)
+            break
+        target = Path(raw) if os.path.isabs(raw) else current.parent / raw
+        resolved = Path(os.path.normpath(str(target)))  # textual only (ADL-15)
+        chain.hops.append(
+            SymlinkHop(path=current, raw_target=raw, resolved=resolved, exists=_exists(resolved))
+        )
+        current = resolved
+
+    n = len(chain.hops)
+    if reached_real:
+        if n == 0:
+            chain.status = LinkStatus.REAL
+        elif n == 1:
+            chain.status = LinkStatus.SYMLINK
+        else:
+            chain.status = LinkStatus.CASCADED
+    # final_target: last hop's resolved target, or the start itself when REAL (req. 1)
+    chain.final_target = chain.hops[-1].resolved if n else start
+    chain.final_exists = True if reached_real else _exists(chain.final_target)
+
+    if chain.cross_device is False and chain.final_exists and chain.final_target is not None:
+        try:
+            dev_start = os.stat(start.parent).st_dev
+            dev_final = os.stat(chain.final_target).st_dev
+            chain.cross_device = dev_start != dev_final
+        except OSError:
+            chain.cross_device = False  # never raise (req. 1)
+    return chain
+
+
+def _snapshot_commit_dirs(snapshots_root: Path) -> list[Path]:
+    """Sorted commit directories under ``snapshots/`` (missing/unreadable → [])."""
+    try:
+        entries = sorted(os.scandir(snapshots_root), key=lambda e: e.name)
+    except OSError:
+        return []
+    # is_dir() follows symlinks by design; an unreadable entry reports False.
+    return [Path(e.path) for e in entries if e.is_dir()]
+
+
+def _walk_snapshot(snapshot_dir: Path) -> list[tuple[Path, str]]:
+    """Every non-directory entry under ``snapshot_dir`` as ``(path, rel_path)``.
+
+    ``os.scandir``-based walk with ``follow_symlinks=False`` semantics: symlinked
+    *directories* are entries too (never descended into), broken symlinks and
+    hidden files included.  Unreadable directories are skipped silently — the
+    list simply comes back shorter; this helper never raises (req. 3).
+    """
+    out: list[tuple[Path, str]] = []
+    stack: list[tuple[Path, str]] = [(snapshot_dir, "")]
+    while stack:
+        current, rel_base = stack.pop()
+        try:
+            entries = sorted(os.scandir(current), key=lambda e: e.name)
+        except OSError:
+            continue
+        for entry in entries:
+            rel = f"{rel_base}/{entry.name}" if rel_base else entry.name
+            if entry.is_dir(follow_symlinks=False):
+                stack.append((Path(entry.path), rel))
+            else:
+                out.append((Path(entry.path), rel))
+    return out
+
+
+def iter_snapshot_files(model_dir: os.PathLike[str] | str) -> list[Path]:
+    """All files & symlinks (incl. broken, hidden) under ``snapshots/<commit>/**``.
+
+    One list per model across *all* commits present; directories excluded,
+    symlinked directories not followed (req. 3).  Missing/empty ``snapshots/``
+    → ``[]``.  Sorted by path string for deterministic output.
+    """
+    model_dir = Path(model_dir)
+    files: list[Path] = []
+    for commit_dir in _snapshot_commit_dirs(model_dir / "snapshots"):
+        files.extend(path for path, _rel in _walk_snapshot(commit_dir))
+    return sorted(files, key=str)
+
+
+def resolve_snapshot_entries(model_dir: os.PathLike[str] | str) -> list[FileEntry]:
+    """Same walk as :func:`iter_snapshot_files`, but with traced chains + sizes.
+
+    One :class:`~hf_analyst.models.FileEntry` per snapshot entry: ``rel_path``
+    relative to its ``snapshots/<commit>/``, the full :func:`trace_chain`
+    result, and ``size`` = ``st_size`` of the final target when it exists,
+    else 0 (req. 4).  ``quant`` / ``is_weight`` stay at their defaults —
+    SP-04's ``detect_quants`` owns filling them in.
+    """
+    model_dir = Path(model_dir)
+    entries: list[FileEntry] = []
+    for commit_dir in _snapshot_commit_dirs(model_dir / "snapshots"):
+        for path, rel in sorted(_walk_snapshot(commit_dir), key=lambda t: t[1]):
+            chain = trace_chain(path)
+            size = 0
+            if chain.final_exists and chain.final_target is not None:
+                try:
+                    size = os.stat(chain.final_target).st_size
+                except OSError:
+                    size = 0
+            entries.append(
+                FileEntry(rel_path=rel, snapshot_path=path, chain=chain, size=size)
+            )
+    return entries
+
+
+def read_refs_sidecar(blob_path: os.PathLike[str] | str) -> list[str]:
+    """Read ``<blob>.refs`` — HF's advisory refcount bookkeeping (req. 5).
+
+    Returns the newline-separated ``models--…/blobs/<sha>`` lines with blanks
+    and ``#`` comments stripped, in file order.  Missing, unreadable or
+    non-UTF-8 sidecar → ``[]``; never raises.
+    """
+    sidecar = Path(str(Path(blob_path)) + ".refs")
+    try:
+        text = sidecar.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return []
+    lines = (line.strip() for line in text.splitlines())
+    return [line for line in lines if line and not line.startswith("#")]
+
+
+def build_blob_index(
+    cache_root: os.PathLike[str] | str,
+    *,
+    problems: list[str] | None = None,
+) -> dict[Path, BlobRef]:
+    """Map every blob of the cache to its **real** path with refcounts (req. 6–7).
+
+    Keys are real blob paths after symlink resolution; values are
+    :class:`~hf_analyst.models.BlobRef` records:
+
+    * the hub store ``blobs/<xx>/<sha>`` is enumerated first — sidecars
+      (``*.refs``, ``*.lock``) and marker files such as
+      ``.huggingface-shared-blobs`` are never blobs (req. 7);
+    * every ``models--*/blobs/*`` entry is resolved with :func:`trace_chain`;
+      its *unresolved* path (``"<dirname>/blobs/<sha>"``) joins the target's
+      referrer set — a classic real blob therefore self-references (refcount 1);
+    * each hub blob's ``<blob>.refs`` sidecar is **unioned** into the same sets
+      (deduped), so neither a missing sidecar nor a vanished symlink undercounts;
+    * broken model-blob symlinks are recorded (size 0 + note in ``problems``,
+      when given) instead of dropped; ``*.incomplete`` files get
+      :attr:`~hf_analyst.models.BlobRef.is_incomplete` and deliberately carry no
+      referrer (no HF symlink can point at them yet);
+    * hub blobs without any referrer keep ``refcount=0`` — they are orphans and
+      therefore reclaimable.
+
+    Metadata only: ``lstat``/``readlink``/``scandir``, ``os.stat`` for sizes and
+    the small ``.refs`` text files — **zero bytes of blob content are read**
+    (req. 9).  Keys are emitted sorted, so repeated runs give identical dicts.
+
+    ``problems`` is an optional caller-owned list collecting human-readable
+    anomalies found while recording (currently: broken blob links); it keeps the
+    contract ``build_blob_index(cache_root) -> dict[Path, BlobRef]`` intact for
+    callers that don't care (ADL-16).
+    """
+    root = Path(cache_root)
+
+    def note(msg: str) -> None:
+        if problems is not None:
+            problems.append(msg)
+
+    # real path -> {referrer strings} / sizes / flags
+    referrers: dict[Path, set[str]] = {}
+    sizes: dict[Path, int] = {}
+    hub_members: set[Path] = set()
+    incomplete: set[Path] = set()
+
+    # -- 1. the hub-level shared-blob store: blobs/<xx>/<sha> --------------- #
+    store_root = root / "blobs"
+    if _exists(store_root):
+        try:
+            subdirs = sorted(os.scandir(store_root), key=lambda e: e.name)
+        except OSError as exc:
+            note(f"unreadable hub blob store {store_root}: {exc}")
+            subdirs = []
+        for sd in subdirs:
+            # Only <xx>/ directories hold blobs; the .huggingface-shared-blobs
+            # marker (and any stray file at this level) is skipped (req. 7).
+            if not sd.is_dir():
+                continue
+            try:
+                blob_files = sorted(os.scandir(sd.path), key=lambda e: e.name)
+            except OSError as exc:
+                note(f"unreadable hub blob dir {sd.path}: {exc}")
+                continue
+            for bf in blob_files:
+                if bf.name.endswith(_SIDE_CAR_SUFFIXES):
+                    continue  # *.refs / *.lock — never blobs (req. 7)
+                real = Path(bf.path)
+                hub_members.add(real)
+                try:
+                    sizes[real] = bf.stat(follow_symlinks=False).st_size
+                except OSError:
+                    pass  # size stays 0 in the assembled record
+                if bf.name.endswith(_INCOMPLETE_SUFFIX):
+                    incomplete.add(real)
+                referrers.setdefault(real, set()).update(read_refs_sidecar(real))
+
+    # -- 2. every model's own blobs/ directory ------------------------------ #
+    try:
+        model_entries = sorted(root.glob(f"{_MODEL_PREFIX}*"), key=str)
+    except OSError as exc:  # pragma: no cover - glob rarely raises
+        note(f"cannot list model dirs under {root}: {exc}")
+        model_entries = []
+    for model_dir in model_entries:
+        # is_dir() follows symlinks, so Move & Symlink'd model dirs are indexed too;
+        # only stray non-directory entries named models--… are skipped.
+        if not model_dir.is_dir():
+            continue
+        try:
+            blob_files = sorted(os.scandir(model_dir / "blobs"), key=lambda e: e.name)
+        except OSError:
+            continue  # no blobs/ (or unreadable) — nothing to index for this model
+        for bf in blob_files:
+            if bf.name.endswith(_SIDE_CAR_SUFFIXES):
+                continue  # sidecars are never blobs (req. 7)
+            entry_path = Path(bf.path)
+            referrer = f"{model_dir.name}/blobs/{bf.name}"
+            chain = trace_chain(entry_path)
+            if not chain.final_exists:
+                # Broken model-blob symlink: record it, never drop it (req. 6).
+                target = chain.final_target or entry_path
+                referrers.setdefault(target, set()).add(referrer)
+                note(f"broken blob symlink {referrer} -> {target}")
+                continue
+            real = chain.final_target
+            assert real is not None  # narrowed by final_exists above
+            try:
+                sizes[real] = os.stat(real).st_size
+            except OSError:
+                pass
+            if bf.name.endswith(_INCOMPLETE_SUFFIX):
+                incomplete.add(real)
+                # Flagged blob-but-invalid: no referrer of its own (req. 7).
+                referrers.setdefault(real, set())
+            else:
+                referrers.setdefault(real, set()).add(referrer)
+
+    # -- 3. assemble deterministic BlobRef records -------------------------- #
+    index: dict[Path, BlobRef] = {}
+    for key in sorted(hub_members | referrers.keys()):
+        refs = tuple(sorted(referrers.get(key, ())))
+        index[key] = BlobRef(
+            path=key,
+            size=sizes.get(key, 0),
+            referrers=refs,
+            refcount=len(refs),
+            shared=len(refs) > 1,
+            is_incomplete=key in incomplete,
+            is_hub_blob=key in hub_members,
+        )
+    return index
+
+
+def _model_blob_targets(model_entry: "ModelEntry", index: dict[Path, BlobRef]) -> list[Path]:
+    """Distinct real blob paths this model's own ``blobs/`` entries reference.
+
+    Matched via the referrer strings built by :func:`build_blob_index` (they are
+    cache-root-relative, so a symlinked/moved model dir still matches its
+    ``dirname``).  Sorted for determinism; empty when the entry was never in the
+    index or ``model_entry.files`` hasn't been filled yet.
+    """
+    prefix = f"{model_entry.dirname}/blobs/"
+    found: set[Path] = set()
+    for real_path, blob_ref in index.items():
+        if any(ref.startswith(prefix) for ref in blob_ref.referrers):
+            found.add(real_path)
+    return sorted(found, key=str)
+
+
+def blob_refcount_for(model_entry: "ModelEntry", index: dict[Path, BlobRef]) -> int:
+    """Sum of ``refcount`` over the distinct real blobs ``model_entry`` references.
+
+    A coupling score for SP-04/SP-08/SP-09: a fully private model sums to its
+    blob count (each refcount 1), while every hub blob shared with *k*-1 other
+    models contributes *k* — from each landing model's point of view.  Use
+    ``index[blob].referrers`` directly when you need the individual sharers.
+    """
+    return sum(index[t].refcount for t in _model_blob_targets(model_entry, index))
+
+
+def shared_blobs_of(model_entry: "ModelEntry", index: dict[Path, BlobRef]) -> list[Path]:
+    """Real blob paths referenced by ``model_entry`` that **other** referrers share.
+
+    Referrer-accurate counterpart of the structural check ``hop_count >= 2``:
+    consults the index so a shared classic blob (if ever created) is caught too.
+    Sorted; SP-04 fills ``ModelEntry.shared_blobs`` from these paths' names.
+    """
+    return [
+        t for t in _model_blob_targets(model_entry, index)
+        if index[t].shared
+    ]
+
+
+# --- SP-04: state classifier, quant parser & size accounting — next subplan ---

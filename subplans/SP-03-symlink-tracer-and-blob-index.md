@@ -6,7 +6,7 @@
 | **Milestones** | M2 |
 | **Depends on** | SP-02 |
 | **Blocks** | SP-04, SP-08, SP-09 |
-| **Status** | ☐ Not started |
+| **Status** | ✅ Done (2026-12-16) — see tracking.md LOG |
 
 ## Goal
 The core pain point of the whole project: resolve **every** file in every snapshot to its real bytes, classify the link chain (real / 1-hop / cascaded 2+ / broken / loop / denied), and build the **hub-level blob index with refcounts** so shared blobs are never destroyed.
