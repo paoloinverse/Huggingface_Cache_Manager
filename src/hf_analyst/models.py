@@ -90,6 +90,12 @@ class MountInfo:
     fstype: str = ""
     options: tuple[str, ...] = ()
     read_only: bool = False
+    is_bind: bool = False  # ADL-14 (SP-02): duplicate device string or none/bind fstype
+
+    @property
+    def label(self) -> str:
+        """Display label for the UI 'Storage & Symlinks' column (ADL-14)."""
+        return f"{self.fstype} on {self.device}"
 
     def to_dict(self) -> dict:
         return {
@@ -98,6 +104,7 @@ class MountInfo:
             "fstype": self.fstype,
             "options": list(self.options),
             "read_only": self.read_only,
+            "is_bind": self.is_bind,
         }
 
     @classmethod
@@ -109,6 +116,7 @@ class MountInfo:
             fstype=str(data.get("fstype", "")),
             options=tuple(str(o) for o in data.get("options", ()) or ()),
             read_only=bool(data.get("read_only", False)),
+            is_bind=bool(data.get("is_bind", False)),
         )
 
 

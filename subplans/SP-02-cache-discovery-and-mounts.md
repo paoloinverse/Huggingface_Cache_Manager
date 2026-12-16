@@ -6,7 +6,7 @@
 | **Milestones** | M1 |
 | **Depends on** | SP-01 |
 | **Blocks** | SP-03 … SP-10 |
-| **Status** | ☐ Not started |
+| **Status** | ✅ Done (2026-12-16) — see tracking.md LOG |
 
 ## Goal
 Answer two questions deterministically, with zero third-party deps: **where is the cache?** and **what filesystem/mount is any path on (and is it read-only)?** Deliver `MountTable` + `discover_cache_root()` + the first half of `scanner.py`.
