@@ -36,7 +36,7 @@ Master plan §6 (install), §8 (edge-case matrix), §3 (README expectations). `t
 7. Add `--dry-run` printing the actions without executing (testable here).
 
 ### README.md
-8. Sections: What it does (3 bullet points, plain language), Screenshot placeholder, Install (apt line, clone, `./install.sh`, launch from app grid), First run (what the tree shows, colours), Moving models (Hot/Cold, the two move styles explained in a table: "still works with transformers" vs "frees the cache entry"), Deleting (permanent, double confirmation), Redownloading incomplete, Configuration file location + Import/Export, Troubleshooting (Wayland/X11: `libxcb-cursor0`; "app doesn't start" → run `.venv/bin/hf-cache-analyst` in a terminal), Uninstall, License.
+8. Sections: What it does (3 bullet points, plain language), Screenshot placeholder, Install (apt line, clone, `./install.sh`, launch from app grid), First run (what the tree shows, colours), Moving models (Hot/Cold, the two move styles explained in a table: "still works with transformers" vs "frees the cache entry"), Deleting (permanent, double confirmation), Redownloading incomplete, Configuration file location + Import/Export, Troubleshooting (Wayland/X11: `libxcb-cursor0`; "app doesn't start" → run `.venv/bin/hf-cache-analyst` in a terminal), Uninstall, License (Apache-2.0 — the repo's `LICENSE` file).
 9. Every command in the README must be copy-pasteable and verified against this repo's actual paths.
 
 ### End-to-end validation

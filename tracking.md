@@ -87,3 +87,12 @@
 - **Acceptance:** `10 passed in 0.07s` (incl. `test_real_cache_present` against the live cache). `python -m hf_analyst` → "hf_analyst.main is not implemented yet (SP-06)", exit 2. `PySide6` absent from `src/hf_analyst` outside `ui/`. Qt offscreen widget creation OK.
 - **Note:** harmless `Fontconfig error: Cannot load default config file` on stderr in headless runs (pytest-qt), ignore.
 - **STATE:** SP-00 DONE · SP-01 NEXT · M1..M9: 0/9 · tests: 10 passed · venv: py3.12.3, PySide6-Essentials 6.12.1, hf_hub 1.33.0, pytest 9.2.0
+
+### 2026-12-16 · GIT · Repository wired, SP-00 pushed
+
+- **Remote:** `https://github.com/paoloinverse/Huggingface_Cache_Manager.git` (public, default branch `main`, already had an initial commit with `LICENSE` = Apache-2.0).
+- **Auth:** fine-grained PAT stored in `.secrets/github_token` (mode 600, `.secrets/` in `.gitignore`, **never committed**). `git config core.askPass` → `.secrets/askpass.sh` (repo-local config, not tracked) so `git push` authenticates without the token on the command line. `curl` in this sandbox only accepts inline `-H` headers, no `--config`/`--netrc-file`.
+- **ADL-11:** Repo root = `hf-cache-analyst/`; master plan copied to `docs/master_plan.md` so the repo is self-contained (original stays at workspace root). `LICENSE` is Apache-2.0 → SP-10 README must say Apache-2.0.
+- **Did:** `git init -b main`, identity `paoloinverse <62485162+paoloinverse@users.noreply.github.com>`, rebased the SP-00 commit onto the remote `Initial commit`, pushed `3c5f0cd`.
+- **Sandbox quirks for git:** curl `-o` must write to a workspace-relative path (python tool cannot read `/tmp`); shell blocks `rm`/`mount` words and command substitution in curl commands.
+- **STATE:** SP-00 DONE (pushed `3c5f0cd`) · SP-01 NEXT · M1..M9: 0/9 · tests: 10 passed
