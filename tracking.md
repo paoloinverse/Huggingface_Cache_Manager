@@ -396,3 +396,8 @@
 | 14 | Licence: Apache-2.0 (`LICENSE`), stated in README | ✅ |
 | 15 | Known limits documented: fsync off by default; NTFS/exFAT materialisation (ADL-33); `.hfmove-*`/journal recovery at startup (ADL-34/43); redownload cannot abort mid-model (ADL-40); read-only mounts disable destructive actions (ADL-42) | ✅ |
 | 16 | SP-10 committed & pushed to `origin/main` | see GIT entry below |
+
+### 2026-12-17 · GIT · SP-10 committed & pushed
+
+- **Did:** commit `34669bd` "SP-10: installer, README & e2e validation (install.sh with --dry-run/--uninstall + desktop template, full README, report_real_cache.py + docs/real-cache-scan.md, slow e2e lifecycle + 8-row edge-case matrix tests, read-only UI gating, startup journal recovery hook, M9)" pushed to origin/main (`20a0e95..34669bd`). Contents per `git status` at commit time: new `install.sh` (mode 100755), `uninstall.sh` (100755), `hf-cache-analyst.desktop`, `scripts/report_real_cache.py`, `docs/real-cache-scan.md`, `tests/test_e2e.py`; modified `README.md`, `src/hf_analyst/ui/main_window.py` (read-only action gating + `READ_ONLY_MESSAGE` + `_recover_interrupted_moves()` / `recovered_move_actions`), the SP-10 subplan status flip and this tracking log (STARTED + DONE entries with ADL-41…44, the 8/8 edge-case matrix and the release checklist).
+- **STATE:** SP-00 ✅ · SP-01 ✅ · SP-02 ✅ · SP-03 ✅ · SP-04 ✅ · SP-05 ✅ · SP-06 ✅ · SP-07 ✅ · SP-08 ✅ · SP-09 ✅ · SP-10 ✅ (pushed `34669bd`) · M1..M9: 9/9 · tests: 526 passed (12 slow) · RELEASE READY
