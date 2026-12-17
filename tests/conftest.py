@@ -344,3 +344,89 @@ def real_cache() -> Path:
     if not path.is_dir():
         pytest.skip(f"live cache not present: {path}")
     return path
+
+
+# --------------------------------------------------------------------------- #
+# SP-12 folder-layout fixtures
+# --------------------------------------------------------------------------- #
+@pytest.fixture
+def lmstudio_models(tmp_path: Path) -> Path:
+    """LM Studio-style folder: <publisher>/<model>/*.gguf + model.yaml + config.json.
+
+    Contains a complete publisher/model model, a ``*.incomplete`` partial model,
+    a no-weights directory (not a model) and a hidden directory (skipped).
+    """
+    root = tmp_path / "lmstudio" / "models"
+    complete = root / "lmstudio-community" / "Qwen3-8B-GGUF"
+    complete.mkdir(parents=True)
+    (complete / "Qwen3-8B-Q4_K_M.gguf").write_bytes(b"q4km" * 32)   # 128 B
+    (complete / "mmproj-F16.gguf").write_bytes(b"mm" * 8)            # 16 B
+    (complete / "model.yaml").write_text("quantization: Q4_K_M\n", encoding="utf-8")
+    (complete / "config.json").write_text('{"torch_dtype": "bfloat16"}', encoding="utf-8")
+    partial = root / "lmstudio-community" / "Half-GGUF"
+    partial.mkdir(parents=True)
+    (partial / "Half-Q4_K_S.gguf").write_bytes(b"h" * 40)
+    (partial / "Half-Q4_K_S.gguf.incomplete").write_bytes(b"partial")
+    docs_only = root / "lmstudio-community" / "docs-only"
+    docs_only.mkdir(parents=True)
+    (docs_only / "README.md").write_text("no weights here", encoding="utf-8")
+    hidden = root / ".internal"
+    hidden.mkdir(parents=True)
+    (hidden / "x.gguf").write_bytes(b"hidden")
+    return root
+
+
+@pytest.fixture
+def unsloth_models(tmp_path: Path) -> Path:
+    """Unsloth-style folder with flat <model>, <org>/<name> and an MLX 4bit model."""
+    root = tmp_path / "unsloth" / "models"
+    flat = root / "Llama-3.2-1B-Instruct"
+    flat.mkdir(parents=True)
+    (flat / "model.safetensors").write_bytes(b"s" * 200)
+    (flat / "config.json").write_text('{"torch_dtype": "bfloat16"}', encoding="utf-8")
+    org = root / "unsloth" / "Llama-3.2-3B-Instruct"
+    org.mkdir(parents=True)
+    (org / "model.safetensors").write_bytes(b"t" * 300)
+    (org / "config.json").write_text('{"torch_dtype": "bfloat16"}', encoding="utf-8")
+    mlx = root / "mlx-community" / "Llama-3.2-1B-4bit"
+    mlx.mkdir(parents=True)
+    (mlx / "weights.safetensors").write_bytes(b"m" * 120)
+    (mlx / "config.json").write_text(
+        '{"quantization_config": {"quant_method": "mlx", "bits": 4}, '
+        '"torch_dtype": "bfloat16"}',
+        encoding="utf-8",
+    )
+    return root
+
+
+@pytest.fixture
+def external_hf_cache(tmp_path: Path) -> CacheTree:
+    """An external HF-hub-layout cache (shared-blob layout, one model)."""
+    root = tmp_path / "external_hf" / "hub"
+    root.mkdir(parents=True)
+    m = build_model(
+        root, "acme", "external-model",
+        {
+            "config.json": b'{"torch_dtype": "float16"}',
+            "model.safetensors": b"external-weights" * 12,
+        },
+        layout="shared",
+    )
+    return CacheTree(root, [m])
+
+
+@pytest.fixture
+def generic_models(tmp_path: Path) -> Path:
+    """Generic folder: flat model + publisher/model sharing one symlinked weight."""
+    root = tmp_path / "generic_models"
+    shared = tmp_path / "shared_weights.bin"
+    shared.write_bytes(b"SHARED-WEIGHT" * 25)   # 325 B
+    flat = root / "flat-model"
+    flat.mkdir(parents=True)
+    (flat / "weights.gguf").write_bytes(b"f" * 100)
+    os.symlink(shared, flat / "shared.bin")
+    pub = root / "acme" / "shared-model"
+    pub.mkdir(parents=True)
+    (pub / "model-Q8_0.gguf").write_bytes(b"p" * 80)
+    os.symlink(shared, pub / "shared.bin")
+    return root

@@ -6,7 +6,7 @@
 | **Milestones** | M10 |
 | **Depends on** | SP-11 |
 | **Blocks** | SP-13, SP-14, SP-15 |
-| **Status** | 📋 Planned |
+| **Status** | ✅ Done (2026-12-17) — see tracking.md LOG |
 
 ## Goal
 Scan every tree kind into the **same** `CacheScan`/`ModelEntry` vocabulary so the rest of the app (tree model, dialogs, operations) does not care whether a model lives in an HF hub cache, an Unsloth models folder, an LM Studio library or an arbitrary models directory. Two pieces: a permission-safe folder-layout scanner and a multi-root orchestrator that composes it with the existing HF `scan_cache()`.

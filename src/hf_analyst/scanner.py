@@ -54,9 +54,12 @@ from .models import (
     CacheScan,
     CacheState,
     FileEntry,
+    LayoutKind,
     LinkStatus,
     ModelEntry,
+    ModelRoot,
     MountInfo,
+    RootKind,
     StorageTier,
     SymlinkChain,
     SymlinkHop,
@@ -1550,10 +1553,66 @@ def _safe_mtime(path: Path) -> float | None:
         return None
 
 
+def _coerce_root_kind(root_kind) -> RootKind:
+    """Enum coercion for the optional ``root_kind`` tagging argument (SP-12)."""
+    if root_kind is None:
+        return RootKind.HF_CACHE
+    if isinstance(root_kind, RootKind):
+        return root_kind
+    try:
+        return RootKind(str(root_kind))
+    except (ValueError, TypeError):
+        return RootKind.HF_CACHE
+
+
+def _fill_single_root(
+    scan: CacheScan,
+    root: Path,
+    kind: RootKind,
+    rid: str,
+    info: CacheRootInfo | None,
+) -> None:
+    """Tag models/hub blobs and fill the single-entry ``scan.roots`` (SP-12 req. 12)."""
+    from .roots import root_id_for  # local import: roots.py imports this module
+
+    effective_id = rid or root_id_for(kind, root)
+    for m in scan.models:
+        m.root_id = effective_id
+        m.root_kind = kind
+        m.layout = LayoutKind.HF_HUB
+    if scan.hub_blobs:
+        scan.hub_blobs = [replace(b, root_id=effective_id) for b in scan.hub_blobs]
+    problems = list(info.problems) if info is not None else []
+    exists = bool(info.exists) if info is not None else bool(scan.cache_root is not None)
+    scan.roots = [
+        ModelRoot(
+            id=effective_id,
+            kind=kind,
+            path=root,
+            label="",
+            source=scan.source,
+            enabled=True,
+            exists=exists,
+            real_path=scan.real_root,
+            layout=LayoutKind.HF_HUB,
+            read_only=scan.read_only,
+            mount=scan.mount,
+            model_count=len(scan.models),
+            total_unique_bytes=scan.total_unique_bytes,
+            total_logical_bytes=scan.total_logical_bytes,
+            warnings=list(scan.warnings),
+            problems=problems,
+        )
+    ]
+
+
 def scan_cache(
     cache_root: os.PathLike[str] | str | None = None,
     config: Config | None = None,
     mounts: MountTable | None = None,
+    *,
+    root_id: str = "",
+    root_kind: RootKind | None = None,
 ) -> CacheScan:
     """One full, **never-raising** scan of a Hugging Face cache root (req. 13).
 
@@ -1568,13 +1627,23 @@ def scan_cache(
     counts every distinct real blob once (index sizes), ``total_logical_bytes``
     sums per-model logical sizes (shared blobs counted per model — deliberately
     larger).
+
+    SP-12 additive hooks: optional keyword-only ``root_id`` / ``root_kind`` tag
+    every model (``root_id``/``root_kind``/``layout=HF_HUB``) and every hub blob
+    (``root_id``), and fill a single-entry ``scan.roots``.  Positional calls
+    ``scan_cache(root, config, mounts)`` behave exactly as before.
     """
     t0 = time.perf_counter()
     started = datetime.now(timezone.utc)
+    kind = _coerce_root_kind(root_kind)
+    resolved_root: Path | None = None
+    root_info: CacheRootInfo | None = None
 
     def finish(scan: CacheScan) -> CacheScan:
         scan.scanned_at = started
         scan.duration_s = time.perf_counter() - t0
+        if resolved_root is not None:
+            _fill_single_root(scan, resolved_root, kind, root_id, root_info)
         return scan
 
     try:
@@ -1585,12 +1654,14 @@ def scan_cache(
         else:
             root = _abs_path(cache_root)
             scan.source = "argument"
+        resolved_root = root
         scan.cache_root = root
 
         table = mounts if mounts is not None else read_mounts()
         scan.warnings.extend(table.warnings)
 
         info = probe_cache_root(root, table)
+        root_info = info
         scan.real_root = info.real_path
         scan.mount = info.mount
         scan.read_only = info.read_only
