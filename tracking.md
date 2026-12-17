@@ -486,3 +486,9 @@
 - **Acceptance: all ✅.** `pytest tests/test_folder_scan.py tests/test_multiscan.py -q` → 48 passed; full `pytest -q` → **628 passed** (579 prior + 49 new: 29 folder, 19 multiscan, 1 scaffold); `pytest -m slow -q` → 12 passed; `pytest -m realcache -q` → 14 passed. Live read-only: `scan_roots(discover_roots(Config()))` → 1 root (`hf_cache`, 4 models, all COMPLETE), `total_unique_bytes=170383921172`, `total_logical_bytes=192144408788`, identical to single-root `scan_cache`, ~16 ms, JSON round-trip equal, no cache mutation; folder performance test 100 models / 1100 files < 1 s.
 - **Handoff:** SP-13 reads `ModelEntry.layout`/`root_id`/`root_kind` and `scan.roots` (root layout now FLAT/PUBLISHER_MODEL/HF_HUB); SP-14 uses `scan_roots()` in the worker (pass `config`, `mounts`, `progress`, `cancel`) and per-root totals/problems/warnings on `scan.roots`; SP-15 `--scan-only` serializes the multi-root `CacheScan` (`roots`, tagged models/blobs).
 - **STATE:** SP-00 ✅ · SP-01 ✅ · SP-02 ✅ · SP-03 ✅ · SP-04 ✅ · SP-05 ✅ · SP-06 ✅ · SP-07 ✅ · SP-08 ✅ · SP-09 ✅ · SP-10 ✅ · SP-11 ✅ · SP-12 ✅ · SP-13 📋 · SP-14 📋 · SP-15 📋 · M1..M9: 9/9 · tests: 628 passed (12 slow)
+
+
+### 2026-12-17 · GIT · SP-12 committed & pushed
+
+- **Did:** commit `3009ee3` "SP-12: folder layout scanners & multi-root scan orchestrator" pushed to origin/main: new `src/hf_analyst/folders.py`, `src/hf_analyst/multiscan.py`, `tests/test_folder_scan.py`, `tests/test_multiscan.py`; modified `src/hf_analyst/scanner.py`, `tests/conftest.py`, `tests/test_scaffold.py`, `subplans/SP-12-folder-scanners-multi-root-scan.md` (status ✅), this tracking log (STARTED + DONE entries with ADL-47, acceptance).
+- **STATE:** SP-00 ✅ · SP-01 ✅ · SP-02 ✅ · SP-03 ✅ · SP-04 ✅ · SP-05 ✅ · SP-06 ✅ · SP-07 ✅ · SP-08 ✅ · SP-09 ✅ · SP-10 ✅ · SP-11 ✅ (pushed `e66a06d`) · SP-12 ✅ (pushed `3009ee3`) · SP-13 📋 · SP-14 📋 · SP-15 📋 · M1..M9: 9/9 · tests: 628 passed (12 slow)
