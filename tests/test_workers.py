@@ -435,3 +435,108 @@ def test_worker_signals_contract():
         assert hasattr(runner, name), f"TaskRunner missing relay signal {name}"
     assert runner.busy is False and runner.active_label is None
     assert runner.wait(100) is True             # idle pools answer immediately
+
+
+# --------------------------------------------------------------------------- #
+# SP-14 — multi-root ScanWorker / submit_scan
+# --------------------------------------------------------------------------- #
+from hf_analyst.models import LayoutKind, RootKind
+from hf_analyst.roots import make_root
+from hf_analyst.scanner import scan_cache
+
+
+def test_scan_worker_multi_root_progress_and_finish(qapp, lmstudio_models, unsloth_models):
+    app = QApplication.instance()
+    runner = TaskRunner()
+    roots = [
+        make_root(RootKind.LMSTUDIO, lmstudio_models, label="LM Studio models"),
+        make_root(RootKind.UNSLOTH, unsloth_models, label="Unsloth Studio models"),
+    ]
+    spy_fin = QSignalSpy(runner.scanFinished)
+    spy_prog = QSignalSpy(runner.progress)
+
+    worker = runner.submit_scan(None, Config(), roots=roots)
+    assert isinstance(worker, ScanWorker)
+    assert worker.label == "scanning cache trees"
+    assert runner.busy
+
+    assert _pump(app, lambda: spy_fin.count() == 1 and not runner.busy), "scan never landed"
+    scan = _args(spy_fin)[0][0]
+    assert isinstance(scan, CacheScan)
+    assert [r.label for r in scan.roots] == ["LM Studio models", "Unsloth Studio models"]
+    # per-root progress mapped to percent: 0% for root 0, 50% for root 1 of 2
+    prog = _args(spy_prog)
+    assert all(isinstance(p[0], int) for p in prog)
+    messages = [p[1] for p in prog]
+    assert any("scanning LM Studio models" in m for m in messages)
+    assert any("scanning Unsloth Studio models" in m for m in messages)
+    assert 0 in [p[0] for p in prog] and 50 in [p[0] for p in prog]
+    assert runner.wait(2000)
+
+
+def test_scan_worker_multi_root_cancel_before_start(qapp, lmstudio_models):
+    app = QApplication.instance()
+    root = make_root(RootKind.LMSTUDIO, lmstudio_models)
+
+    worker = ScanWorker(None, Config(), roots=[root])
+    spy_fin = QSignalSpy(worker.signals.finished)
+    spy_cancel = QSignalSpy(worker.signals.cancelled)
+    worker.cancel()                       # cancelled before the pool runs it
+    pool = workers_mod.QThreadPool()
+    pool.setMaxThreadCount(1)
+    pool.start(worker)
+    assert _pump(app, lambda: spy_cancel.count() == 1), "cancel never landed"
+    assert spy_fin.count() == 0
+    assert pool.waitForDone(2000)
+
+
+def test_scan_worker_multi_root_cancel_between_roots(qapp, lmstudio_models, unsloth_models,
+                                                     monkeypatch):
+    app = QApplication.instance()
+    runner = TaskRunner()
+    roots = [
+        make_root(RootKind.LMSTUDIO, lmstudio_models, label="LM Studio models"),
+        make_root(RootKind.UNSLOTH, unsloth_models, label="Unsloth Studio models"),
+    ]
+    import hf_analyst.multiscan as multiscan_mod
+
+    holder: dict[str, ScanWorker] = {}
+    real_one = multiscan_mod._scan_one_root
+
+    def cancel_after_first(root, cfg, table, cancel):
+        result = real_one(root, cfg, table, cancel)
+        if holder.get("worker") is not None:
+            holder["worker"].cancel()      # cancel while root 1 was being scanned
+            holder["worker"] = None
+        return result
+
+    monkeypatch.setattr(multiscan_mod, "_scan_one_root", cancel_after_first)
+    spy_fin = QSignalSpy(runner.scanFinished)
+    spy_cancel = QSignalSpy(runner.scanCancelled)
+
+    worker = runner.submit_scan(None, Config(), roots=roots)
+    holder["worker"] = worker
+    assert _pump(app, lambda: spy_cancel.count() == 1 and not runner.busy), "cancel never landed"
+    assert spy_fin.count() == 0          # result dropped
+
+
+def test_submit_scan_signature_backward_compatible():
+    import inspect
+
+    sig = inspect.signature(TaskRunner.submit_scan)
+    params = list(sig.parameters)
+    assert params == ["self", "cache_root", "config", "roots"]
+    assert sig.parameters["cache_root"].default is None
+    assert sig.parameters["config"].default is None
+    assert sig.parameters["roots"].kind is inspect.Parameter.KEYWORD_ONLY
+    assert sig.parameters["roots"].default is None
+
+    wsig = inspect.signature(ScanWorker.__init__)
+    assert wsig.parameters["cache_root"].default is None
+    assert wsig.parameters["config"].default is None
+    assert wsig.parameters["roots"].kind is inspect.Parameter.KEYWORD_ONLY
+    # legacy positional construction still works
+    w = ScanWorker("/tmp/hub", Config())
+    assert w.cache_root is not None and w.roots is None
+    w2 = ScanWorker()
+    assert w2.cache_root is None and w2.roots is None

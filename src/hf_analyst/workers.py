@@ -43,6 +43,7 @@ from PySide6.QtCore import (
 )
 
 from .models import Cancelled  # noqa: F401 — re-export (ADL-32)
+from .multiscan import scan_roots
 from .scanner import scan_cache
 
 logger = logging.getLogger("hf_analyst.workers")
@@ -223,43 +224,74 @@ class _BaseWorker(QRunnable):
 
 
 class ScanWorker(_BaseWorker):
-    """Runs :func:`scanner.scan_cache` off the GUI thread (req. 2).
+    """Runs a cache scan off the GUI thread (req. 2; SP-14 multi-root mode).
 
-    Emits ``progress(-1, "scanning <root>")`` once up front, then exactly one
-    terminal signal: ``finished(CacheScan)`` or ``failed(message, traceback)``
-    (the scanner never raises for IO/permission problems — the guard exists only
-    for genuinely unexpected bugs).
+    Two modes:
 
-    **Cancel semantics (documented per req. 2):** a scan takes well under three
-    seconds, so cancellation is checked *before start* (a cancelled-before-start
-    worker emits ``cancelled()`` without scanning) and *after finish* (if the
-    user cancelled mid-scan, the result is dropped and ``cancelled()`` is emitted
-    instead of ``finished()``).  There is no mid-scan polling — none is needed.
+    * ``cache_root is not None`` — the legacy single-root path: exactly
+      :func:`scanner.scan_cache` for that root (``--cache``/tests);
+    * ``cache_root is None`` — multi-root: :func:`multiscan.scan_roots` over
+      ``roots`` (or discovery when ``roots is None``) with per-root progress
+      mapped to percent (``int(done/total*100)``, ``-1`` when total unknown)
+      and cancellation checked before/between roots and after the scan.
+
+    Emits exactly one terminal signal: ``finished(CacheScan)``, ``failed(...)``
+    or ``cancelled()``.  A scan cancelled mid-flight drops its result and emits
+    ``cancelled()``.
     """
 
-    def __init__(self, cache_root: Path | str | None, config: Any = None) -> None:
+    def __init__(
+        self,
+        cache_root: Path | str | None = None,
+        config: Any = None,
+        *,
+        roots: Any = None,
+    ) -> None:
         super().__init__(thread_name="hf-scan")
         self.cache_root = Path(cache_root) if cache_root is not None else None
         self.config = config
-        shown = self.cache_root if self.cache_root is not None else "(discovering cache root)"
-        self.label = f"scanning {shown}"
+        self.roots = list(roots) if roots is not None else None
+        if self.cache_root is not None:
+            self.label = f"scanning {self.cache_root}"
+        else:
+            self.label = "scanning cache trees"
+
+    def _on_root_progress(self, done: int, total: int, message: str) -> None:
+        """Map ``progress(done, total, msg)`` to a percent emit (SP-14 req. 15)."""
+        try:
+            total_i = int(total or 0)
+            done_i = int(done or 0)
+        except (TypeError, ValueError):
+            total_i, done_i = 0, 0
+        percent = max(0, min(100, int(100 * done_i / total_i))) if total_i > 0 else -1
+        self.signals.progress.emit(percent, message)
 
     def run(self) -> None:
         self._name_thread()
         self.signals.started.emit()
-        if self._token.is_cancelled():        # cancel check 1/2: before start
+        if self._token.is_cancelled():        # cancel check 1/3: before start
             self.signals.cancelled.emit()
             return
-        self.signals.progress.emit(-1, f"scanning {self.cache_root}" if self.cache_root
-                                    else "scanning (discovering cache root)")
         try:
-            scan = scan_cache(self.cache_root, self.config)
+            if self.cache_root is not None:
+                self.signals.progress.emit(-1, f"scanning {self.cache_root}")
+                scan = scan_cache(self.cache_root, self.config)
+            else:
+                scan = scan_roots(
+                    self.roots,
+                    config=self.config,
+                    progress=self._on_root_progress,
+                    cancel=self._token,
+                )
+        except Cancelled:                     # cancel check 2/3: between roots
+            logger.debug("scan cancelled mid-flight")
+            self.signals.cancelled.emit()
+            return
         except Exception as exc:              # req. 8 — never propagate to Qt
             _emit_failure(self.signals, exc)
             return
-        if self._token.is_cancelled():        # cancel check 2/2: after finish
-            logger.debug("scan of %s finished but was cancelled; result dropped",
-                         self.cache_root)
+        if self._token.is_cancelled():        # cancel check 3/3: after finish
+            logger.debug("scan finished but was cancelled; result dropped")
             self.signals.cancelled.emit()
             return
         self.result = scan
@@ -351,13 +383,21 @@ class TaskRunner(QObject):
         self._owners: dict[int, _BaseWorker] = {}
 
     # -- submission ---------------------------------------------------------- #
-    def submit_scan(self, cache_root: Path | str | None, config: Any = None) -> ScanWorker:
-        """Queue :func:`scanner.scan_cache` on the scan pool; returns the worker.
+    def submit_scan(
+        self,
+        cache_root: Path | str | None = None,
+        config: Any = None,
+        *,
+        roots: Any = None,
+    ) -> ScanWorker:
+        """Queue a scan on the scan pool; returns the worker.
 
-        ``cache_root=None`` means discovery (config override → env → default),
-        recorded on ``scan.source`` by the scanner itself.
+        ``cache_root=None`` means multi-root mode: ``roots`` (or discovery via
+        ``config``) through :func:`multiscan.scan_roots`.  An explicit
+        ``cache_root`` keeps the legacy single-root :func:`scanner.scan_cache`
+        path (``--cache``/tests).
         """
-        worker = ScanWorker(cache_root, config)
+        worker = ScanWorker(cache_root, config, roots=roots)
         self._track(worker, self._scan_pool)
         return worker
 

@@ -6,7 +6,7 @@
 | **Milestones** | M12 |
 | **Depends on** | SP-13, SP-08, SP-09 |
 | **Blocks** | SP-15 |
-| **Status** | 📋 Planned |
+| **Status** | ✅ Done |
 
 ## Goal
 Put the multiple cache trees into the running application: a worker scan over all roots, a dynamic **tree bar** with one filter chip per tree + an **Add tree** button, a **Manage Trees** dialog, root context-menu actions, and root-aware Move / Delete / Redownload / journal recovery so every tree behaves like the main HF cache for browsing **and** operations — safely.
@@ -70,16 +70,16 @@ SP-11 (config fields, `discover_roots`, `ModelRoot`), SP-12 (`scan_roots`), SP-1
 15. **ScanWorker / TaskRunner**: `ScanWorker(cache_root=None, config=None, *, roots=None)` — when `cache_root` is not None → legacy single-root `scan_cache(cache_root, config)`; otherwise → `scan_roots(roots, config=config)` with per-root progress (`progress(done, total, "scanning <label>")` mapped by the worker to percent) and cancel before/between/after (mid-scan cancel drops the result and emits `cancelled()`); `TaskRunner.submit_scan(cache_root=None, config=None, *, roots=None)` unchanged for existing callers. `_start_scan` in MainWindow calls `submit_scan(None, self._config)` for multi-root.
 
 ## Acceptance criteria
-- [ ] `QT_QPA_PLATFORM=offscreen pytest tests/test_main_window.py tests/test_dialogs.py tests/test_workers.py tests/test_folder_ops.py -q` passes
-- [ ] Multi-root scan in MainWindow (fake/synthetic roots): tree shows one root row per tree; chips created for every root; clicking a chip filters; `All trees` restores; a root added via `+ Add tree` appears as a new chip **and** new tree root after rescan (dynamic addition); removing/hiding a root removes/hides both
-- [ ] `RootsDialog`: add/browse/remove/enable/override round-trips into `Config`; `validation_issues()` reports missing/duplicate/nested; `apply_to_config()` touches no files; OK triggers rescan; `SettingsDialog` button opens it (offscreen)
-- [ ] Root context menu: Rescan, Copy path, Edit path, Remove/Hide work and persist; expanded root ids preserved across rescan
-- [ ] Status bar shows aggregate counts + per-root tooltip; read-only root shows RO chip and disables Move/Delete/Redownload for its checked models with a status message; redownload ignores non-HF models with a message
-- [ ] Move on an LM Studio / generic folder model: `SYMLINK` → destination `<dest>/<publisher>/<model>/…` real files, source path is a symlink, rescan shows COMPLETE + external_symlink + tier; `PRUNE` → source dir gone, destination complete; HF model move behaviour unchanged (SP-08 tests still pass)
-- [ ] Delete on a folder model: `delete_dir` removes only that model dir, `freed_bytes` == sum of regular file sizes, other roots/models untouched; `unlink_only` vs `unlink_and_target` for an external-symlinked folder model; path outside root / stale plan / missing confirm still blocked; HF shared-blob delete tests still pass
-- [ ] Redownload: only HF-root checked partial/aborted models are downloaded (mocked `snapshot_download`), per root cache_dir; non-HF models skipped with note
-- [ ] Startup recovery sweeps every HF root × destination roots; unchanged when no destinations configured
-- [ ] Existing single-root UI tests updated for the root level/chips pass; live cache read-only smoke shows the real HF root with 4 models and no mutation
+- [x] `QT_QPA_PLATFORM=offscreen pytest tests/test_main_window.py tests/test_dialogs.py tests/test_workers.py tests/test_folder_ops.py -q` passes
+- [x] Multi-root scan in MainWindow (fake/synthetic roots): tree shows one root row per tree; chips created for every root; clicking a chip filters; `All trees` restores; a root added via `+ Add tree` appears as a new chip **and** new tree root after rescan (dynamic addition); removing/hiding a root removes/hides both
+- [x] `RootsDialog`: add/browse/remove/enable/override round-trips into `Config`; `validation_issues()` reports missing/duplicate/nested; `apply_to_config()` touches no files; OK triggers rescan; `SettingsDialog` button opens it (offscreen)
+- [x] Root context menu: Rescan, Copy path, Edit path, Remove/Hide work and persist; expanded root ids preserved across rescan
+- [x] Status bar shows aggregate counts + per-root tooltip; read-only root shows RO chip and disables Move/Delete/Redownload for its checked models with a status message; redownload ignores non-HF models with a message
+- [x] Move on an LM Studio / generic folder model: `SYMLINK` → destination `<dest>/<publisher>/<model>/…` real files, source path is a symlink, rescan shows COMPLETE + external_symlink + tier; `PRUNE` → source dir gone, destination complete; HF model move behaviour unchanged (SP-08 tests still pass)
+- [x] Delete on a folder model: `delete_dir` removes only that model dir, `freed_bytes` == sum of regular file sizes, other roots/models untouched; `unlink_only` vs `unlink_and_target` for an external-symlinked folder model; path outside root / stale plan / missing confirm still blocked; HF shared-blob delete tests still pass
+- [x] Redownload: only HF-root checked partial/aborted models are downloaded (mocked `snapshot_download`), per root cache_dir; non-HF models skipped with note
+- [x] Startup recovery sweeps every HF root × destination roots; unchanged when no destinations configured
+- [x] Existing single-root UI tests updated for the root level/chips pass; live cache read-only smoke shows the real HF root with 4 models and no mutation
 
 ## Test plan
 `test_main_window.py`: multi-root fixture apply_scan → root rows/chips; chip click → proxy root filter; add-root flow with monkeypatched `QFileDialog.getExistingDirectory` → config saved, rescan called, chip added; remove/hide root flow; context menu action handlers called directly; expansion preservation; status/tooltip text; action enable matrix across roots/RO/layouts; move/delete/redownload handlers group by root and call operations with per-root `cache_root` (monkeypatch/spy + real tmp fixtures); empty-state page only when no root exists; legacy single-root scan still renders.

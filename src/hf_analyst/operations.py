@@ -59,7 +59,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Literal
 
-from .models import Cancelled, ModelEntry, MoveStyle
+from .models import (
+    Cancelled,
+    LayoutKind,
+    ModelEntry,
+    MoveStyle,
+    RootKind,
+    root_for_model,
+)
 from .scanner import (
     build_blob_index,
     format_bytes,
@@ -82,6 +89,7 @@ __all__ = [
     "MoveResult",
     "MoveBatchResult",
     "build_destination_dir",
+    "build_folder_destination_dir",
     "plan_move",
     "preflight_move",
     "execute_move",
@@ -101,6 +109,7 @@ __all__ = [
     "DeleteEntry",
     "DeletePlan",
     "DeleteResult",
+    "DeleteBatchResult",
     "plan_delete",
     "execute_delete",
     "DELETE_BLOCK_CODES",
@@ -272,6 +281,9 @@ class MovePlan:
     # -- SP-08 additions (appended with defaults) -----------------------------
     cache_root: Path | None = None
     shared_blobs_kept: list[Path] = field(default_factory=list)
+    # -- SP-14 additions (appended with defaults) -----------------------------
+    root_kind: RootKind = RootKind.HF_CACHE
+    layout: LayoutKind = LayoutKind.HF_HUB
 
     @property
     def copy_files(self) -> list[PlannedFile]:
@@ -427,6 +439,64 @@ def _digest_of(path: Path, algo: Literal["sha256", "sha1"]) -> str | None:
 # --------------------------------------------------------------------------- #
 # destination layout (req. 1)
 # --------------------------------------------------------------------------- #
+def _coerce_layout(layout: Any) -> LayoutKind:
+    """Tolerant ``LayoutKind`` coercion (raw strings / ``None`` ⇒ HF_HUB default)."""
+    if isinstance(layout, LayoutKind):
+        return layout
+    if layout is None:
+        return LayoutKind.HF_HUB
+    try:
+        return LayoutKind(str(layout).strip().lower())
+    except (ValueError, TypeError):
+        return LayoutKind.HF_HUB
+
+
+def _coerce_root_kind(kind: Any) -> RootKind:
+    if isinstance(kind, RootKind):
+        return kind
+    try:
+        return RootKind(str(kind).strip().lower())
+    except (ValueError, TypeError):
+        return RootKind.HF_CACHE
+
+
+def _is_hf_layout_model(model: ModelEntry) -> bool:
+    """True when ``model`` lives in an HF hub-layout root (``models--*`` + blobs)."""
+    return _coerce_layout(getattr(model, "layout", LayoutKind.HF_HUB)) is LayoutKind.HF_HUB
+
+
+def build_folder_destination_dir(
+    dest_root: str | os.PathLike[str], org: str, name: str
+) -> Path:
+    """``<dest_root>/<org>/<name>`` when ``org`` is non-empty else ``<dest_root>/<name>``.
+
+    Folder-layout models (LM Studio / Unsloth / generic folders) may be flat
+    (``<name>`` only) or publisher/model shaped.  Same traversal guards as
+    :func:`build_destination_dir`; never resolves symlinks.
+    """
+    root = _abs_path(dest_root)
+    org_s = str(org or "").strip()
+    name_s = str(name or "").strip()
+    if not name_s:
+        raise MoveBlocked("folder model has no name — cannot derive a destination", "unsupported")
+    parts: list[tuple[str, str]] = []
+    if org_s:
+        parts.append(("org", org_s))
+    parts.append(("name", name_s))
+    for label, part in parts:
+        if Path(part).is_absolute() or "/" in part or "\\" in part:
+            raise MoveBlocked(
+                f"invalid folder model {label} part: {part!r} (must be a single path component)",
+                "unsupported",
+            )
+        if part in (".", "..") or ".." in Path(part).parts:
+            raise MoveBlocked(
+                f"invalid folder model {label} part: {part!r} ('..' component)",
+                "unsupported",
+            )
+    return root.joinpath(*[p for _lbl, p in parts])
+
+
 def build_destination_dir(dest_root: str | os.PathLike[str], repo_id: str) -> Path:
     """``<dest_root>/<org>/<name>`` for a ``repo_id`` — traversal-safe.
 
@@ -480,17 +550,36 @@ def plan_move(
             raise MoveBlocked(f"unknown move style: {style!r}", "unsupported") from exc
 
     repo_id = (model.repo_id or "").strip()
-    if not repo_id:
+    if not repo_id and not (model.org or model.name):
         raise MoveBlocked("model carries no repo_id — cannot derive a destination", "unsupported")
     if dest_root is None or not str(dest_root).strip():
         raise MoveBlocked(f"no destination given for {repo_id}", "unsupported")
 
+    layout = _coerce_layout(getattr(model, "layout", LayoutKind.HF_HUB))
+    root_kind = _coerce_root_kind(getattr(model, "root_kind", RootKind.HF_CACHE))
+
+    # SP-14: resolve the model's root from scan.roots (by root_id, with a
+    # real-path fallback); a legacy scan without roots falls back to
+    # ``scan.cache_root`` for HF models.
+    model_root = root_for_model(scan, model) if scan is not None else None
+    if model_root is not None:
+        root_kind = _coerce_root_kind(getattr(model_root, "kind", root_kind))
+        if layout is LayoutKind.HF_HUB and model_root.layout is not LayoutKind.UNKNOWN:
+            layout = _coerce_layout(model_root.layout)
+
     dest_root_p = _abs_path(dest_root)
-    dest_model_dir = build_destination_dir(dest_root_p, repo_id)   # may raise 'unsupported'
+    if layout is LayoutKind.HF_HUB:
+        dest_model_dir = build_destination_dir(dest_root_p, repo_id)   # may raise 'unsupported'
+    else:
+        dest_model_dir = build_folder_destination_dir(
+            dest_root_p, model.org, model.name or repo_id
+        )
 
     # -- source resolution ----------------------------------------------------#
     cache_root: Path | None = None
-    if scan is not None and getattr(scan, "cache_root", None) is not None:
+    if model_root is not None and model_root.path is not None:
+        cache_root = _abs_path(model_root.path)
+    elif scan is not None and getattr(scan, "cache_root", None) is not None:
         cache_root = _abs_path(scan.cache_root)
     src: Path | None = None
     if model.path is not None:
@@ -509,6 +598,10 @@ def plan_move(
     table = mounts if mounts is not None else read_mounts()
 
     # -- req. 15: read-only source mount ---------------------------------------#
+    if getattr(model, "read_only", False) or (
+        model_root is not None and bool(getattr(model_root, "read_only", False))
+    ):
+        raise MoveBlocked(f"source model/root is read-only: {src}", "read_only_source")
     if table.is_read_only(src):
         raise MoveBlocked(f"source model is on a read-only mount: {src}", "read_only_source")
 
@@ -563,8 +656,10 @@ def plan_move(
     is_repoint = src.is_symlink()   # live truth beats a possibly stale scan flag (req. 4)
     if is_repoint:
         files, total_bytes = _plan_repoint(src, dest_model_dir, table, warnings)
-    else:
+    elif layout is LayoutKind.HF_HUB:
         files, total_bytes = _plan_content(src, dest_model_dir, table, warnings)
+    else:
+        files, total_bytes = _plan_folder_content(model, src, dest_model_dir, warnings)
 
     plan = MovePlan(
         repo_id=repo_id,
@@ -577,6 +672,8 @@ def plan_move(
         target_existing=target_existing,
         warnings=warnings,
         cache_root=cache_root if cache_root is not None else src.parent,
+        root_kind=root_kind,
+        layout=layout,
     )
 
     # -- reqs. 8/9 content gates --------------------------------------------------#
@@ -609,7 +706,12 @@ def plan_move(
             )
 
     # -- req. 9: advisory keep-list for PRUNE (commit re-derives this fresh) -------#
-    if style is MoveStyle.PRUNE and not is_repoint and scan is not None:
+    if (
+        style is MoveStyle.PRUNE
+        and not is_repoint
+        and scan is not None
+        and layout is LayoutKind.HF_HUB
+    ):
         hub_by_path = {str(getattr(b, "path", "")): b for b in (getattr(scan, "hub_blobs", None) or [])}
         kept: list[Path] = []
         for f in plan.files:
@@ -863,6 +965,90 @@ def _plan_content(
     return files, total
 
 
+def _plan_folder_content(
+    model: ModelEntry,
+    src: Path,
+    dest_model_dir: Path,
+    warnings: list[str],
+) -> tuple[list[PlannedFile], int]:
+    """Enumerate a folder-layout move (SP-14 req. 10): flatten to real files.
+
+    Every file in ``model.files`` becomes a real (dereferenced) copy at
+    ``<dest>/<org>/<name>/<rel_path>`` — the destination is self-contained and
+    never contains symlinks.  ``total_bytes`` sums the real file sizes to copy,
+    deduplicating shared/hardlinked files once per model.  Broken links are
+    skipped with a warning (never copied as dangling entries).
+    """
+    from .models import FileEntry  # local import keeps the module import-light
+
+    entries: list[Any] = list(getattr(model, "files", None) or ())
+    if not entries:
+        # Hand-built entries without a file list: fall back to the disk walk.
+        for p, rel in _iter_files(src):
+            entries.append(FileEntry(rel_path=rel, snapshot_path=p, chain=trace_chain(p)))
+
+    files: list[PlannedFile] = []
+    total = 0
+    seen_inodes: set[tuple[int, int]] = set()
+    seen_rel: set[str] = set()
+    hardlinked = 0
+    for fe in entries:
+        rel = str(getattr(fe, "rel_path", "") or "").lstrip("/")
+        if not rel or ".." in Path(rel).parts or Path(rel).is_absolute():
+            warnings.append(f"folder file skipped (unsafe relative path): {rel!r}")
+            continue
+        if rel in seen_rel:
+            continue
+        seen_rel.add(rel)
+        src_p = getattr(fe, "snapshot_path", None)
+        src_p = Path(src_p) if src_p is not None else (src / rel)
+        chain = getattr(fe, "chain", None) or trace_chain(src_p)
+        real = (
+            chain.final_target
+            if chain is not None and chain.final_exists and chain.final_target is not None
+            else None
+        )
+        if real is None:
+            if _lexists(src_p):
+                warnings.append(f"folder file skipped (broken link): {rel}")
+            else:
+                warnings.append(f"folder file skipped (missing): {rel}")
+            continue
+        try:
+            st = os.stat(real)
+        except OSError as exc:
+            warnings.append(f"folder file skipped ({rel}): {exc}")
+            continue
+        if _stat_mod.S_ISDIR(st.st_mode):
+            warnings.append(f"folder entry skipped (directory): {rel}")
+            continue
+        if not _stat_mod.S_ISREG(st.st_mode):
+            warnings.append(f"folder entry skipped (not a regular file): {rel}")
+            continue
+        files.append(
+            PlannedFile(
+                src=src_p,
+                dst=dest_model_dir / Path(rel),
+                size=int(st.st_size),
+                kind="meta",
+                sha_kind="none",
+            )
+        )
+        ino = (int(st.st_dev), int(st.st_ino))
+        if ino not in seen_inodes:
+            seen_inodes.add(ino)
+            total += int(st.st_size)
+            if int(getattr(st, "st_nlink", 1)) > 1:
+                hardlinked += 1
+    if hardlinked:
+        warnings.append(
+            f"{hardlinked} file(s) are hardlinked elsewhere — copied as independent real "
+            "files (the other model keeps its own directory entries)"
+        )
+    files.sort(key=lambda f: str(f.dst))
+    return files, total
+
+
 def _plan_repoint(
     src_link: Path,
     dest_model_dir: Path,
@@ -963,6 +1149,17 @@ def verify_tree(plan: MovePlan, mode: Literal["size", "hash"] = "size") -> list[
                 problems.append(
                     f"hash mismatch for {f.dst.name}: filename says {expected}, content hashes to {digest}"
                 )
+    # SP-14: folder moves flatten to real files — no symlinks inside the destination.
+    if _coerce_layout(getattr(plan, "layout", LayoutKind.HF_HUB)) is not LayoutKind.HF_HUB:
+        dest_root = Path(plan.dest_model_dir)
+        if _lexists(dest_root):
+            for p, rel in _iter_files(dest_root):
+                try:
+                    lst = os.lstat(p)
+                except OSError:
+                    continue
+                if _stat_mod.S_ISLNK(lst.st_mode):
+                    problems.append(f"unexpected symlink in flattened destination: {rel}")
     return problems
 
 
@@ -1337,6 +1534,22 @@ def _commit_prune(plan: MovePlan, warnings: list[str]) -> None:
     cache_root = plan.cache_root
     dirname = src.name
 
+    if _coerce_layout(getattr(plan, "layout", LayoutKind.HF_HUB)) is not LayoutKind.HF_HUB:
+        # SP-14 req. 10: folder roots have no hub refs/locks/blob store — PRUNE
+        # simply removes the source model directory (never following symlinks).
+        if _lexists(src):
+            try:
+                _rmtree_no_follow(src)
+            except OSError as exc:
+                raise MoveFailed(
+                    RuntimeError(
+                        f"source removal failed after a verified copy — the model data "
+                        f"is intact at {plan.dest_model_dir}: {exc}"
+                    ),
+                    rolled_back=False,
+                ) from exc
+        return
+
     if _lexists(src):
         try:
             _rmtree_no_follow(src)                # req. 14: never follows symlinks
@@ -1549,6 +1762,8 @@ def _execute_materialize(
             "planned_files": len(plan.files),
             "started_at": datetime.now(timezone.utc).isoformat(),
             "dest_existed_before": pre_existing_content,
+            "root_kind": getattr(plan.root_kind, "value", str(plan.root_kind)),
+            "layout": getattr(plan.layout, "value", str(plan.layout)),
         }
         write_journal(dest, journal)
 
@@ -1574,7 +1789,14 @@ def _execute_materialize(
                     progress(done_box[0], total, _msg)
 
             _copy_file(f.src, dst_p, cancel=cancel,
-                       part=(f.kind == "blob"), on_read=_on_read)
+                       part=(
+                           f.kind == "blob"
+                           or (
+                               _coerce_layout(getattr(plan, "layout", LayoutKind.HF_HUB))
+                               is not LayoutKind.HF_HUB
+                               and f.kind != "link"
+                           )
+                       ), on_read=_on_read)
 
         # e. verify before anything destructive (req. 10e)
         problems = verify_tree(plan, mode=verify_mode)
@@ -1669,6 +1891,8 @@ def _execute_repoint(
             "planned_files": 0,
             "started_at": datetime.now(timezone.utc).isoformat(),
             "dest_existed_before": pre_existing_content,
+            "root_kind": getattr(plan.root_kind, "value", str(plan.root_kind)),
+            "layout": getattr(plan.layout, "value", str(plan.layout)),
         }
 
     try:
@@ -1861,6 +2085,23 @@ class DeleteResult:
     errors: list[str] = field(default_factory=list)
 
 
+@dataclass
+class DeleteBatchResult:
+    """Aggregate of per-root :class:`DeleteResult` runs (SP-14 req. 11).
+
+    The UI uses this for the status line / error box; the existing
+    :class:`DeleteResult` contract is unchanged.
+    """
+
+    deleted_models: list[str] = field(default_factory=list)
+    freed_bytes: int = 0
+    removed_blobs: list[Path] = field(default_factory=list)
+    kept_shared_blobs: list[Path] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+    results: list[DeleteResult] = field(default_factory=list)
+
+
 # --------------------------------------------------------------------------- #
 # delete helpers
 # --------------------------------------------------------------------------- #
@@ -1911,6 +2152,52 @@ def _regular_bytes_under(root: Path, *, skip_sidecars: bool = False) -> int:
 def _blob_file_bytes(model_dir: Path) -> int:
     """Regular-file blob bytes under ``<model_dir>/blobs`` (symlinks count 0)."""
     return _regular_bytes_under(model_dir / "blobs", skip_sidecars=True)
+
+
+def _folder_shared_file_warnings(model: ModelEntry, model_dir: Path) -> list[str]:
+    """SP-14 req. 11 — warn about folder files shared with other models.
+
+    Shared via hardlink (``st_nlink > 1``) or via a symlink whose target lies
+    outside the model directory.  Deleting this model only unlinks its own
+    directory entries; the other model's entries (and the shared content) stay.
+    """
+    entries: list[tuple[Path, Path | None]] = []
+    files = list(getattr(model, "files", None) or ())
+    if files:
+        for fe in files:
+            p = getattr(fe, "snapshot_path", None)
+            chain = getattr(fe, "chain", None)
+            target = (
+                chain.final_target
+                if chain is not None and chain.final_exists and chain.final_target is not None
+                else None
+            )
+            if p is None and target is None:
+                continue
+            entries.append((Path(p) if p is not None else Path(target), target))
+    else:
+        for p, _rel in _iter_files(model_dir):
+            ch = trace_chain(p)
+            entries.append((p, ch.final_target if ch.final_exists else None))
+    shared = 0
+    base = _realpath(model_dir)
+    for p, target in entries:
+        real = _abs_path(target) if target is not None else _realpath(p)
+        try:
+            if not _is_within(real, base):
+                shared += 1
+                continue
+            if int(getattr(os.stat(real), "st_nlink", 1)) > 1:
+                shared += 1
+        except OSError:
+            continue
+    if shared:
+        return [
+            f"{model.repo_id or model_dir.name}: {shared} file(s) are shared with other "
+            "models (hardlink/symlink) — deleting removes only this model's directory; "
+            "the other model's copy stays"
+        ]
+    return []
 
 
 def _refs_sidecar_for(blob_path: Path) -> Path:
@@ -2020,8 +2307,11 @@ def plan_delete(
     targets = {str(t) for t in (delete_targets or ())}
 
     # -- fresh metadata-only blob index (refcounts as they are on disk) ------ #
+    # SP-14: folder-layout models have no hub blob store — only HF-layout models
+    # participate in refcount/orphan/refs logic.
+    has_hf = any(_is_hf_layout_model(m) for m in chosen)
     index: dict[Path, Any] = {}
-    if root is not None and root.is_dir():
+    if has_hf and root is not None and root.is_dir():
         try:
             index = build_blob_index(root)
         except OSError as exc:  # pragma: no cover - build_blob_index never raises
@@ -2037,7 +2327,8 @@ def plan_delete(
                 hub_referrers.setdefault(real_path, set()).add(dirname)
 
     # -- one entry per model ------------------------------------------------- #
-    deleting: set[str] = set()          # dirnames whose *data* is removed
+    deleting: set[str] = set()          # HF dirnames whose *data* is removed
+    folder_paths: set[Path] = set()     # SP-14: folder-layout model dirs
     seen: set[Path] = set()
     for m in chosen:
         path = _path_of(m)
@@ -2049,6 +2340,7 @@ def plan_delete(
             continue
         seen.add(path)
         dirname = path.name
+        hf_layout = _is_hf_layout_model(m)
         is_link = bool(m.external_symlink) or _is_link(path)
         if is_link:
             target = _abs_path(m.real_path) if m.real_path is not None else _realpath(path)
@@ -2077,12 +2369,18 @@ def plan_delete(
                 f"{m.repo_id or dirname}: {len(m.incomplete_files)} incomplete file(s) "
                 "will be deleted too"
             )
+        if not hf_layout:
+            folder_paths.add(path)
+            plan.warnings.extend(_folder_shared_file_warnings(m, path))
         plan.entries.append(DeleteEntry(model=m, action=action, target=target))
-        if action in ("delete_dir", "unlink_and_target"):
+        if action in ("delete_dir", "unlink_and_target") and hf_layout:
             deleting.add(dirname)
 
     # -- orphan / kept hub blobs and the .refs sidecars ----------------------- #
-    plan_dirnames = {_model_dirname(e.model) for e in plan.entries}
+    plan_dirnames = {
+        _model_dirname(e.model) for e in plan.entries
+        if _is_hf_layout_model(e.model)
+    }
     orphan_sizes: dict[Path, int] = {}
     for real_path in sorted(hub_referrers, key=str):
         ref = index[real_path]
@@ -2118,16 +2416,27 @@ def plan_delete(
                 entry.bytes_freed += size
                 break
     for entry in plan.entries:
-        if entry.action == "delete_dir":
-            entry.bytes_freed += max(0, int(entry.model.size_exclusive))
-        elif entry.action == "unlink_and_target":
-            entry.bytes_freed += max(0, int(entry.model.size_logical))
-        # unlink_only frees only the symlink → 0 bytes of data
+        hf_layout = _is_hf_layout_model(entry.model)
+        if hf_layout:
+            if entry.action == "delete_dir":
+                entry.bytes_freed += max(0, int(entry.model.size_exclusive))
+            elif entry.action == "unlink_and_target":
+                entry.bytes_freed += max(0, int(entry.model.size_logical))
+            # unlink_only frees only the symlink → 0 bytes of data
+        else:
+            # SP-14 req. 11: folder models count *measured regular-file bytes*
+            # (symlinks count 0; no blob index, no .refs, no .locks).
+            if entry.action == "delete_dir":
+                entry.bytes_freed += _regular_bytes_under(_path_of(entry.model))
+            elif entry.action == "unlink_and_target" and entry.target is not None:
+                entry.bytes_freed += _regular_bytes_under(_abs_path(entry.target))
     plan.bytes_freed = sum(e.bytes_freed for e in plan.entries)
 
-    # -- model-owned lock dirs ------------------------------------------------- #
+    # -- model-owned lock dirs (HF models only) -------------------------------- #
     if root is not None:
         for entry in plan.entries:
+            if not _is_hf_layout_model(entry.model):
+                continue
             lockdir = root / ".locks" / _model_dirname(entry.model)
             if _lexists(lockdir):
                 plan.locks_to_remove.append(lockdir)
@@ -2207,8 +2516,10 @@ def execute_delete(
             raise DeleteBlocked(
                 f"{p} is not under the cache root {cache_root}", code="outside_cache_root"
             )
-        if not p.name.startswith("models--"):
+        if _is_hf_layout_model(e.model) and not p.name.startswith("models--"):
             raise DeleteBlocked(f"{p} is not a models--* directory", code="unsafe_path")
+        if p.parent == p:
+            raise DeleteBlocked(f"{p} is a filesystem root", code="unsafe_path")
         if e.action == "unlink_and_target":
             tgt = _abs_path(e.target) if e.target is not None else None
             if tgt is None:
@@ -2272,19 +2583,29 @@ def execute_delete(
                 if _is_link(p):
                     os.unlink(p)                   # never follow a symlink when deleting
                 else:
-                    result.freed_bytes += _blob_file_bytes(p)
+                    if _is_hf_layout_model(e.model):
+                        result.freed_bytes += _blob_file_bytes(p)
+                    else:
+                        # SP-14: folder models measure all regular-file bytes
+                        result.freed_bytes += _regular_bytes_under(p)
                     _rmtree_no_follow(p)
                 deleted_dirnames.add(p.name)
             elif e.action == "unlink_and_target":
                 if _is_link(p):
                     os.unlink(p)
                 elif p.is_dir():
-                    result.freed_bytes += _blob_file_bytes(p)
+                    if _is_hf_layout_model(e.model):
+                        result.freed_bytes += _blob_file_bytes(p)
+                    else:
+                        result.freed_bytes += _regular_bytes_under(p)
                     _rmtree_no_follow(p)
                 tgt = _abs_path(e.target) if e.target is not None else None
                 if tgt is not None and tgt != p:
                     if _lexists(tgt):
-                        result.freed_bytes += _blob_file_bytes(tgt)
+                        if _is_hf_layout_model(e.model):
+                            result.freed_bytes += _blob_file_bytes(tgt)
+                        else:
+                            result.freed_bytes += _regular_bytes_under(tgt)
                         _rmtree_no_follow(tgt)
                     else:
                         result.warnings.append(f"{repo}: target {tgt} already gone")
