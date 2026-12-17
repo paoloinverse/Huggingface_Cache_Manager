@@ -1,4 +1,4 @@
-"""Filesystem operations for HF Cache Analyst — SP-08 "Move" section.
+"""Filesystem operations for HF Cache Analyst — SP-08 "Move" and SP-09 "Delete" / "Redownload".
 
 The most dangerous code in the project: relocating a model out of the HF cache
 without losing data and without leaving broken links.  Two styles:
@@ -28,10 +28,24 @@ Design rules (subplans/SP-08 + index conventions):
   ambiguous stays (a leak is safe, a deletion is not).
 * destination filesystems without POSIX symlinks (NTFS family) get their
   snapshot entries materialized as real copies instead — see :data:`NO_SYMLINK_FSTYPES`.
+
+The SP-09 sections below the Move engine add the other two operations:
+
+* **Delete** (:func:`plan_delete` / :func:`execute_delete`) — permanent,
+  symlink-aware, refcount-safe deletion behind the hard ``confirmed=True``
+  gate.  The plan is pure; the execute re-authorises every path (under the
+  cache root, or a recorded ``unlink_and_target`` target) and re-verifies every
+  orphan hub blob against a freshly rebuilt index — when in doubt, keep.
+* **Redownload** (:func:`redownload` / :func:`redownload_many`) — resumes an
+  incomplete snapshot through ``huggingface_hub.snapshot_download`` with the
+  kwargs the installed version really supports (no ``resume_download`` in
+  1.x), forwarding bytes to the progress reporter; errors become
+  ``RedownloadResult.error`` instead of raising.
 """
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import logging
 import math
@@ -39,6 +53,7 @@ import os
 import shutil
 import stat as _stat_mod
 import time
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -80,6 +95,22 @@ __all__ = [
     "JOURNAL_NAME",
     "MOVE_BLOCK_CODES",
     "NO_SYMLINK_FSTYPES",
+    # -- SP-09 Delete ---------------------------------------------------------- #
+    "DeleteNotConfirmed",
+    "DeleteBlocked",
+    "DeleteEntry",
+    "DeletePlan",
+    "DeleteResult",
+    "plan_delete",
+    "execute_delete",
+    "DELETE_BLOCK_CODES",
+    # -- SP-09 Redownload ------------------------------------------------------ #
+    "RedownloadResult",
+    "RedownloadBatchResult",
+    "redownload",
+    "redownload_many",
+    "SNAPSHOT_DOWNLOAD_KWARGS",
+    "snapshot_download",
 ]
 
 logger = logging.getLogger("hf_analyst.operations")
@@ -1719,3 +1750,890 @@ def _execute_repoint(
         dest_model_dir=dest,
         style=plan.style,
     )
+
+
+# =========================================================================== #
+# SP-09 — DELETE section
+# =========================================================================== #
+#: req. 4 — the exhaustive set of refusal codes for :class:`DeleteBlocked`.
+DELETE_BLOCK_CODES = (
+    "read_only",
+    "outside_cache_root",
+    "unsafe_path",
+    "missing_cache_root",
+)
+_DEFAULT_DELETE_BLOCK_REASONS = {
+    "read_only": "the cache or model sits on a read-only mount — delete disabled",
+    "outside_cache_root": "refusing to delete a path outside the cache root (stale/hand-edited plan?)",
+    "unsafe_path": "refusing to delete an unsafe path (root, cache root, or mismatched target)",
+    "missing_cache_root": "the delete plan carries no cache root — nothing can be authorised",
+}
+
+
+class DeleteNotConfirmed(Exception):
+    """``execute_delete`` was called without the hard ``confirmed=True`` gate (req. 3).
+
+    Raised *before* anything is touched: the UI passes ``True`` only after the
+    :class:`~hf_analyst.ui.dialogs.DeleteDialog` two-step confirmation.
+    """
+
+
+class DeleteBlocked(Exception):
+    """A delete was refused before touching anything; ``code`` is one of
+    :data:`DELETE_BLOCK_CODES` (accepts the acceptance form
+    ``DeleteBlocked("read_only")`` as well as ``DeleteBlocked(reason, code)``).
+    """
+
+    def __init__(self, reason_or_code: str = "", code: str = "") -> None:
+        if not code and reason_or_code in DELETE_BLOCK_CODES:
+            self.code = reason_or_code
+            self.reason = _DEFAULT_DELETE_BLOCK_REASONS.get(self.code, self.code)
+        else:
+            self.code = code or ""
+            self.reason = reason_or_code or (
+                _DEFAULT_DELETE_BLOCK_REASONS.get(self.code, "") if self.code else ""
+            )
+        text = f"{self.code}: {self.reason}" if self.code and self.reason else (
+            self.reason or self.code or "delete blocked"
+        )
+        super().__init__(text)
+
+    def __str__(self) -> str:
+        return super().__str__()
+
+
+# --------------------------------------------------------------------------- #
+# delete plan / result records (reqs. 1, 5)
+# --------------------------------------------------------------------------- #
+@dataclass
+class DeleteEntry:
+    """One model's delete decision inside a :class:`DeletePlan`.
+
+    ``action``: ``delete_dir`` — the cache entry is a real directory and is
+    removed; ``unlink_only`` — the cache entry is a symlink to an external
+    target, only the symlink goes (0 bytes of data freed); ``unlink_and_target``
+    — the symlink *and* the recorded ``target`` directory are removed.
+    ``target`` is the resolved data directory the entry refers to (``real_path``
+    for symlinked models, the model dir itself otherwise).
+    """
+
+    model: ModelEntry
+    action: Literal["unlink_only", "unlink_and_target", "delete_dir"] = "delete_dir"
+    target: Path | None = None
+    bytes_freed: int = 0
+
+
+@dataclass
+class DeletePlan:
+    """A pure, mutation-free delete plan (reqs. 1, 2).
+
+    ``bytes_freed`` is the sum of the per-entry numbers; ``locks_to_remove``
+    are the model-owned ``<cache_root>/.locks/<models--…>`` dirs;
+    ``refs_to_rewrite`` are the hub ``.refs`` sidecars that lose this plan's
+    referrer lines while their blob survives.  The SP-09 additions appended
+    with defaults: ``cache_root`` (authorises every path in ``execute_delete``),
+    ``orphan_blobs`` (hub blobs to delete — plan-created orphans plus
+    pre-existing refcount-0 orphans, re-verified at execute time) and
+    ``kept_shared_blobs`` (hub blobs kept because a referrer survives).
+    """
+
+    entries: list[DeleteEntry] = field(default_factory=list)
+    bytes_freed: int = 0
+    locks_to_remove: list[Path] = field(default_factory=list)
+    refs_to_rewrite: list[Path] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    # -- SP-09 additions (appended with defaults) -----------------------------
+    cache_root: Path | None = None
+    orphan_blobs: list[Path] = field(default_factory=list)
+    kept_shared_blobs: list[Path] = field(default_factory=list)
+
+
+@dataclass
+class DeleteResult:
+    """Outcome of one :func:`execute_delete` (req. 5); partial failures are
+    collected in ``errors``/``warnings``, never raised."""
+
+    deleted_models: list[str] = field(default_factory=list)
+    freed_bytes: int = 0
+    removed_blobs: list[Path] = field(default_factory=list)
+    kept_shared_blobs: list[Path] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+
+
+# --------------------------------------------------------------------------- #
+# delete helpers
+# --------------------------------------------------------------------------- #
+def _path_of(model: ModelEntry) -> Path | None:
+    """Absolute model-dir path of a :class:`ModelEntry` (``None`` when unset)."""
+    return _abs_path(model.path) if model.path is not None else None
+
+
+def _model_dirname(model: ModelEntry) -> str:
+    """On-disk ``models--…`` dirname (from the path when present)."""
+    p = _path_of(model)
+    return p.name if p is not None else model.dirname
+
+
+def _is_link(path: Path) -> bool:
+    """True when ``path`` is a symlink (``lstat``; missing ⇒ False, never raises)."""
+    try:
+        return _stat_mod.S_ISLNK(os.lstat(path).st_mode)
+    except OSError:
+        return False
+
+
+def _regular_bytes_under(root: Path, *, skip_sidecars: bool = False) -> int:
+    """Sum of regular-file ``lstat`` sizes under ``root`` — symlinks count 0.
+
+    Never follows symlinks (a snapshot link to a blob outside the tree is not
+    double-counted).  ``skip_sidecars`` ignores ``*.refs``/``*.lock``
+    bookkeeping files (delete accounting counts blobs only, req. 5).
+    """
+    total = 0
+    try:
+        walker = os.walk(root, followlinks=False)
+        for dirpath, _dirnames, filenames in walker:
+            for fn in filenames:
+                if skip_sidecars and fn.endswith(_SIDE_CAR_SUFFIXES):
+                    continue
+                try:
+                    st = os.lstat(os.path.join(dirpath, fn))
+                except OSError:
+                    continue
+                if _stat_mod.S_ISREG(st.st_mode):
+                    total += st.st_size
+    except OSError:  # pragma: no cover - os.walk swallows most errors itself
+        pass
+    return total
+
+
+def _blob_file_bytes(model_dir: Path) -> int:
+    """Regular-file blob bytes under ``<model_dir>/blobs`` (symlinks count 0)."""
+    return _regular_bytes_under(model_dir / "blobs", skip_sidecars=True)
+
+
+def _refs_sidecar_for(blob_path: Path) -> Path:
+    """``<blob>.refs`` path of a hub blob."""
+    return Path(str(blob_path) + ".refs")
+
+
+def _referrer_dirname(line: str) -> str:
+    """Model dirname of a ``models--…/blobs/<sha>`` referrer line ('' if none)."""
+    stripped = line.strip()
+    if "/blobs/" not in stripped:
+        return ""
+    return stripped.split("/blobs/", 1)[0]
+
+
+def _rewrite_refs_sidecar(
+    sidecar: Path, drop_dirnames: set[str], warnings: list[str]
+) -> bool:
+    """Atomically drop ``drop_dirnames``' referrer lines from a ``.refs`` sidecar.
+
+    tmp file + ``os.replace`` (req. 4).  An emptied sidecar is deleted **only
+    if the blob itself is gone** — otherwise it is rewritten empty.  Returns
+    True when the file changed.
+    """
+    try:
+        text = sidecar.read_text(encoding="utf-8", errors="surrogateescape")
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        warnings.append(f"could not read {sidecar}: {exc} (blob kept — safe)")
+        return False
+    lines = text.splitlines()
+    kept: list[str] = []
+    changed = False
+    for line in lines:
+        if _referrer_dirname(line) in drop_dirnames:
+            changed = True
+            continue
+        kept.append(line)
+    if not changed:
+        return False
+    blob = Path(str(sidecar)[: -len(".refs")]) if str(sidecar).endswith(".refs") else None
+    if not kept and (blob is None or not _lexists(blob)):
+        _safe_unlink(sidecar)          # empty AND the blob is gone → drop the sidecar
+        return True
+    try:
+        tmp = sidecar.with_name(sidecar.name + f".tmp{os.getpid()}")
+        tmp.write_text("".join(line + "\n" for line in kept), encoding="utf-8")
+        os.replace(tmp, sidecar)
+    except OSError as exc:
+        warnings.append(f"could not rewrite {sidecar}: {exc} (blob kept — safe)")
+        return False
+    return True
+
+
+# --------------------------------------------------------------------------- #
+# plan_delete (reqs. 1, 2)
+# --------------------------------------------------------------------------- #
+def plan_delete(
+    models: Sequence[ModelEntry],
+    include_target: bool = False,
+    *,
+    delete_targets: Iterable[str] | None = None,
+    cache_root: str | os.PathLike[str] | None = None,
+) -> DeletePlan:
+    """Build a :class:`DeletePlan` for ``models`` — **pure**, deletes nothing (req. 2).
+
+    Refcounts come from a fresh, metadata-only :func:`build_blob_index` (lstat /
+    readlink / small ``.refs`` reads — zero blob content).  Rules (req. 1):
+
+    * non-symlinked model → ``delete_dir``, ``bytes_freed = size_exclusive +
+      orphan share``; a hub blob becomes an orphan when **every** referrer
+      belongs to a data-deleting model of this plan (freed once, attributed to
+      the last referrer in plan order); blobs still referenced by an unselected
+      model stay (``kept_shared_blobs`` + ``refs_to_rewrite``);
+    * ``external_symlink`` model → ``unlink_only`` (0 bytes) by default;
+      ``unlink_and_target`` when ``include_target=True`` or its repo id is in
+      ``delete_targets`` → frees ``size_logical`` + orphan share;
+    * also lists ``locks_to_remove`` and ``refs_to_rewrite``;
+    * pre-existing refcount-0 hub blobs (not ``.incomplete``) join
+      ``orphan_blobs`` (garbage collection, re-verified at execute time).
+
+    ``delete_targets`` / ``cache_root`` are keyword-only SP-09 conveniences for
+    the per-model dialog choices and the scan's root; positional calls stay
+    exactly ``plan_delete(models, include_target=False)``.
+    """
+    plan = DeletePlan()
+    chosen = list(models or [])
+    if cache_root is not None:
+        plan.cache_root = _abs_path(cache_root)
+    if not chosen:
+        return plan
+
+    # -- cache root: explicit > common parent of the model dirs -------------- #
+    parents = sorted({_path_of(m).parent for m in chosen if m.path is not None}, key=str)
+    if plan.cache_root is None:
+        if parents:
+            plan.cache_root = parents[0]
+            if len(parents) > 1:
+                plan.warnings.append(
+                    f"models come from different cache roots; using {parents[0]}"
+                )
+        else:
+            plan.warnings.append("cache root unknown: no model has a path")
+    root = plan.cache_root
+
+    targets = {str(t) for t in (delete_targets or ())}
+
+    # -- fresh metadata-only blob index (refcounts as they are on disk) ------ #
+    index: dict[Path, Any] = {}
+    if root is not None and root.is_dir():
+        try:
+            index = build_blob_index(root)
+        except OSError as exc:  # pragma: no cover - build_blob_index never raises
+            plan.warnings.append(f"blob index unavailable: {exc}")
+
+    hub_referrers: dict[Path, set[str]] = {}
+    for real_path, ref in index.items():
+        if not ref.is_hub_blob:
+            continue
+        for line in ref.referrers:
+            dirname = _referrer_dirname(line)
+            if dirname:
+                hub_referrers.setdefault(real_path, set()).add(dirname)
+
+    # -- one entry per model ------------------------------------------------- #
+    deleting: set[str] = set()          # dirnames whose *data* is removed
+    seen: set[Path] = set()
+    for m in chosen:
+        path = _path_of(m)
+        if path is None:
+            plan.warnings.append(f"{m.repo_id or '?'}: no path recorded — skipped")
+            continue
+        if path in seen:
+            plan.warnings.append(f"{m.repo_id or path.name}: listed twice — skipped")
+            continue
+        seen.add(path)
+        dirname = path.name
+        is_link = bool(m.external_symlink) or _is_link(path)
+        if is_link:
+            target = _abs_path(m.real_path) if m.real_path is not None else _realpath(path)
+            want_target = (
+                bool(include_target) or m.repo_id in targets or dirname in targets
+            )
+            action: Literal["unlink_only", "unlink_and_target", "delete_dir"] = (
+                "unlink_and_target" if want_target else "unlink_only"
+            )
+        else:
+            target = path
+            action = "delete_dir"
+        if root is not None and (path == root or not _is_within(path, root)):
+            plan.warnings.append(
+                f"{m.repo_id or dirname}: outside the cache root {root} — "
+                "execute_delete will refuse"
+            )
+        if not _lexists(path):
+            plan.warnings.append(f"{m.repo_id or dirname}: model directory is already gone")
+        if m.read_only:
+            plan.warnings.append(
+                f"{m.repo_id or dirname}: read-only mount — execute_delete will refuse"
+            )
+        if m.incomplete_files and action != "unlink_only":
+            plan.warnings.append(
+                f"{m.repo_id or dirname}: {len(m.incomplete_files)} incomplete file(s) "
+                "will be deleted too"
+            )
+        plan.entries.append(DeleteEntry(model=m, action=action, target=target))
+        if action in ("delete_dir", "unlink_and_target"):
+            deleting.add(dirname)
+
+    # -- orphan / kept hub blobs and the .refs sidecars ----------------------- #
+    plan_dirnames = {_model_dirname(e.model) for e in plan.entries}
+    orphan_sizes: dict[Path, int] = {}
+    for real_path in sorted(hub_referrers, key=str):
+        ref = index[real_path]
+        ref_models = hub_referrers[real_path]
+        if not (ref_models & plan_dirnames):
+            continue                        # no model of this plan references it
+        if ref_models <= deleting:
+            orphan_sizes[real_path] = int(ref.size)
+            plan.orphan_blobs.append(real_path)
+        else:
+            plan.kept_shared_blobs.append(real_path)
+            plan.refs_to_rewrite.append(_refs_sidecar_for(real_path))
+    # pre-existing orphans (refcount 0, never in-flight .incomplete downloads)
+    for real_path in sorted(index, key=str):
+        ref = index[real_path]
+        if ref.is_hub_blob and ref.refcount == 0 and not ref.is_incomplete:
+            plan.orphan_blobs.append(real_path)
+    plan.orphan_blobs = sorted(set(plan.orphan_blobs), key=str)
+    plan.kept_shared_blobs = sorted(set(plan.kept_shared_blobs), key=str)
+    plan.refs_to_rewrite = sorted(set(plan.refs_to_rewrite), key=str)
+
+    # -- per-entry bytes: orphan share attributed to the last referrer --------- #
+    # Only *shared* orphans add bytes: an exclusive hub blob (refcount 1) is
+    # already inside the model's ``size_exclusive`` (compute_sizes puts
+    # ``refcount > 1`` blobs into ``size_shared``, everything else into
+    # ``size_exclusive``), so counting it again would double-count it.
+    for real_path, size in orphan_sizes.items():
+        if int(index[real_path].refcount) <= 1:
+            continue                     # exclusive blob — already in size_exclusive
+        ref_models = hub_referrers[real_path] & deleting
+        for entry in reversed(plan.entries):
+            if _model_dirname(entry.model) in ref_models:
+                entry.bytes_freed += size
+                break
+    for entry in plan.entries:
+        if entry.action == "delete_dir":
+            entry.bytes_freed += max(0, int(entry.model.size_exclusive))
+        elif entry.action == "unlink_and_target":
+            entry.bytes_freed += max(0, int(entry.model.size_logical))
+        # unlink_only frees only the symlink → 0 bytes of data
+    plan.bytes_freed = sum(e.bytes_freed for e in plan.entries)
+
+    # -- model-owned lock dirs ------------------------------------------------- #
+    if root is not None:
+        for entry in plan.entries:
+            lockdir = root / ".locks" / _model_dirname(entry.model)
+            if _lexists(lockdir):
+                plan.locks_to_remove.append(lockdir)
+    return plan
+
+
+# --------------------------------------------------------------------------- #
+# execute_delete (reqs. 3–6)
+# --------------------------------------------------------------------------- #
+def execute_delete(
+    plan: DeletePlan,
+    confirmed: bool = False,
+    progress: Callable[[int, int, str], None] | None = None,
+    *,
+    cancel: Any = None,
+    mounts: "MountTable | None" = None,
+) -> DeleteResult:
+    """Run a :class:`DeletePlan` — permanent, symlink-aware, refcount-safe (reqs. 3–6).
+
+    Hard gate first: ``confirmed`` must be **exactly** ``True`` or
+    :class:`DeleteNotConfirmed` is raised and nothing is touched (req. 3).
+    Then every path is authorised up front (req. 4): model dirs must be
+    ``models--*`` dirs *under the plan's cache root*; an ``unlink_and_target``
+    target is accepted only when it is the recorded target **and** matches what
+    the cache symlink actually points at; lock dirs must sit in
+    ``<cache>/.locks/``; sidecars/orphan blobs in ``<cache>/blobs/``.  Anything
+    else → :class:`DeleteBlocked` before a single file is removed.
+
+    Deletion order: entries (``unlink_only`` → ``os.unlink`` only; ``delete_dir``
+    → ``shutil.rmtree`` never following a symlink; ``unlink_and_target`` →
+    unlink the cache entry + remove the recorded target) → model lock dirs →
+    atomic ``.refs`` rewrites → orphan hub blobs (re-verified against a
+    **freshly rebuilt** index: only refcount-0, never ``.incomplete`` blobs are
+    deleted; their ``.refs``/``.lock`` sidecars and now-empty ``<xx>`` dirs go
+    too).  ``.huggingface-shared-blobs``, ``CACHEDIR.TAG`` and anything outside
+    the cache root (except a recorded ``unlink_and_target`` target) are never
+    touched.  Partial failures are collected in ``DeleteResult.errors`` /
+    ``warnings`` — never raised.  Idempotent: an already-gone model is a
+    warning, not an error.  ``cancel`` (a :class:`~hf_analyst.workers.CancelToken`)
+    is honoured *between* models; already-deleted models stay deleted.
+    """
+    if confirmed is not True:
+        raise DeleteNotConfirmed(
+            "delete requires confirmed=True (the dialog's two-step confirmation gate)"
+        )
+    if plan is None:
+        raise ValueError("execute_delete needs a DeletePlan")
+    result = DeleteResult(kept_shared_blobs=list(plan.kept_shared_blobs or []))
+    entries = list(plan.entries or [])
+    cache_root = _abs_path(plan.cache_root) if plan.cache_root is not None else None
+    if cache_root is None:
+        raise DeleteBlocked("missing_cache_root")
+
+    # ---- read-only gates (req. 4) ------------------------------------------ #
+    table = mounts if mounts is not None else read_mounts()
+    if table.is_read_only(cache_root):
+        raise DeleteBlocked("read_only")
+    for e in entries:
+        p = _path_of(e.model)
+        if getattr(e.model, "read_only", False):
+            raise DeleteBlocked("read_only")
+        if p is None:
+            raise DeleteBlocked("model entry has no path", code="unsafe_path")
+        if table.is_read_only(p):
+            raise DeleteBlocked("read_only")
+        if e.action == "unlink_and_target":
+            if e.target is None:
+                raise DeleteBlocked("unlink_and_target without a recorded target", code="unsafe_path")
+            if table.is_read_only(_abs_path(e.target)):
+                raise DeleteBlocked("read_only")
+
+    # ---- path authorisation, all up front (req. 4) -------------------------- #
+    for e in entries:
+        p = _path_of(e.model)
+        assert p is not None
+        if p == cache_root or not _is_within(p, cache_root):
+            raise DeleteBlocked(
+                f"{p} is not under the cache root {cache_root}", code="outside_cache_root"
+            )
+        if not p.name.startswith("models--"):
+            raise DeleteBlocked(f"{p} is not a models--* directory", code="unsafe_path")
+        if e.action == "unlink_and_target":
+            tgt = _abs_path(e.target) if e.target is not None else None
+            if tgt is None:
+                raise DeleteBlocked("unlink_and_target without a recorded target", code="unsafe_path")
+            if tgt.parent == tgt:
+                raise DeleteBlocked(f"target {tgt} is a filesystem root", code="unsafe_path")
+            if tgt == cache_root or _is_within(cache_root, tgt):
+                raise DeleteBlocked(f"target {tgt} contains the cache root", code="unsafe_path")
+            if _is_link(p) and _realpath(tgt) != _realpath(p):
+                raise DeleteBlocked(
+                    f"recorded target {tgt} does not match the symlink's target {_realpath(p)}",
+                    code="unsafe_path",
+                )
+    for lockdir in plan.locks_to_remove or []:
+        lp = _abs_path(lockdir)
+        if lp.parent != cache_root / ".locks" or not lp.name.startswith("models--"):
+            raise DeleteBlocked(
+                f"lock dir {lp} is not under {cache_root / '.locks'}",
+                code="outside_cache_root",
+            )
+    for sidecar in plan.refs_to_rewrite or []:
+        sp = _abs_path(sidecar)
+        if not _is_within(sp, cache_root / "blobs") or not sp.name.endswith(".refs"):
+            raise DeleteBlocked(
+                f"sidecar {sp} is not under {cache_root / 'blobs'}",
+                code="outside_cache_root",
+            )
+    for blob in plan.orphan_blobs or []:
+        bp = _abs_path(blob)
+        if not _is_within(bp, cache_root / "blobs") or bp.name.startswith("."):
+            raise DeleteBlocked(
+                f"orphan blob {bp} is not under {cache_root / 'blobs'}",
+                code="outside_cache_root",
+            )
+
+    # ---- entries ------------------------------------------------------------ #
+    total = len(entries)
+    deleted_dirnames: set[str] = set()
+    gone_dirnames: set[str] = set()
+    for idx, e in enumerate(entries):
+        if cancel is not None:
+            cancel.raise_if_cancelled()
+        p = _path_of(e.model)
+        assert p is not None
+        repo = e.model.repo_id or p.name
+        if not _lexists(p):
+            result.warnings.append(f"{repo}: already gone — nothing to delete")
+            gone_dirnames.add(p.name)
+            continue
+        try:
+            if e.action == "unlink_only":
+                if not _is_link(p):
+                    result.errors.append(
+                        f"{repo}: unlink_only expects a symlink but {p} is a real "
+                        "directory — skipped (never removed by unlink_only)"
+                    )
+                    continue
+                os.unlink(p)                       # the target dir is untouched (req. 4)
+                deleted_dirnames.add(p.name)
+            elif e.action == "delete_dir":
+                if _is_link(p):
+                    os.unlink(p)                   # never follow a symlink when deleting
+                else:
+                    result.freed_bytes += _blob_file_bytes(p)
+                    _rmtree_no_follow(p)
+                deleted_dirnames.add(p.name)
+            elif e.action == "unlink_and_target":
+                if _is_link(p):
+                    os.unlink(p)
+                elif p.is_dir():
+                    result.freed_bytes += _blob_file_bytes(p)
+                    _rmtree_no_follow(p)
+                tgt = _abs_path(e.target) if e.target is not None else None
+                if tgt is not None and tgt != p:
+                    if _lexists(tgt):
+                        result.freed_bytes += _blob_file_bytes(tgt)
+                        _rmtree_no_follow(tgt)
+                    else:
+                        result.warnings.append(f"{repo}: target {tgt} already gone")
+                deleted_dirnames.add(p.name)
+            else:
+                result.errors.append(f"{repo}: unknown action {e.action!r} — skipped")
+                continue
+        except OSError as exc:
+            result.errors.append(f"{repo}: {type(exc).__name__}: {exc}")
+            continue
+        result.deleted_models.append(repo)
+        if progress is not None:
+            progress(idx + 1, max(total, 1), f"deleted {repo}")
+
+    # ---- model-owned lock dirs (leave every other lock dir alone) ----------- #
+    for lockdir in plan.locks_to_remove or []:
+        lp = _abs_path(lockdir)
+        if not _lexists(lp):
+            continue
+        try:
+            _rmtree_no_follow(lp)
+        except OSError as exc:
+            result.warnings.append(f"could not remove lock dir {lp}: {exc}")
+
+    # ---- surviving .refs sidecars lose this plan's referrer lines ----------- #
+    drop = deleted_dirnames | gone_dirnames
+    if drop:
+        for sidecar in plan.refs_to_rewrite or []:
+            sp = _abs_path(sidecar)
+            if not _lexists(sp):
+                continue
+            try:
+                _rewrite_refs_sidecar(sp, drop, result.warnings)
+            except OSError as exc:  # pragma: no cover - helper guards its IO
+                result.warnings.append(f"could not rewrite {sp}: {exc} (blob kept — safe)")
+
+    # ---- orphan hub blobs, re-verified against a fresh index (reqs. 4, 6) --- #
+    fresh: dict[str, Any] = {}
+    if cache_root.is_dir():
+        try:
+            fresh = {str(k): v for k, v in build_blob_index(cache_root).items()}
+        except OSError as exc:  # pragma: no cover - build_blob_index never raises
+            result.warnings.append(f"could not re-index the hub store: {exc}")
+    for blob in plan.orphan_blobs or []:
+        bp = _abs_path(blob)
+        ref = fresh.get(str(bp))
+        if ref is None:
+            continue                                # already gone (idempotent)
+        # a .refs line whose model dir was just removed (or was already gone) is
+        # stale bookkeeping, not a surviving referrer
+        remaining = [r for r in ref.referrers if _referrer_dirname(r) not in drop]
+        if remaining or ref.is_incomplete:
+            result.warnings.append(
+                f"kept hub blob {bp.name}: still referenced by {len(remaining)} model(s)"
+            )
+            result.kept_shared_blobs.append(bp)
+            continue
+        try:
+            for victim in (bp, _refs_sidecar_for(bp), Path(str(bp) + ".lock")):
+                _safe_unlink(victim)
+            result.freed_bytes += int(ref.size)
+            result.removed_blobs.append(bp)
+        except OSError as exc:  # pragma: no cover - _safe_unlink guards
+            result.errors.append(f"could not remove hub blob {bp}: {exc}")
+            continue
+        parent = bp.parent
+        if parent.parent == cache_root / "blobs" and _dir_is_empty(parent):
+            try:
+                os.rmdir(parent)                    # the now-empty <xx> dir (req. 4)
+            except OSError:  # pragma: no cover - raced with another writer
+                pass
+
+    result.kept_shared_blobs = sorted(set(result.kept_shared_blobs), key=str)
+    if progress is not None and total:
+        progress(total, total, "delete complete")
+    logger.info(
+        "delete: %d model(s) removed, %s freed, %d orphan blob(s)%s",
+        len(result.deleted_models), format_bytes(result.freed_bytes),
+        len(result.removed_blobs),
+        f", {len(result.errors)} error(s)" if result.errors else "",
+    )
+    return result
+
+
+# =========================================================================== #
+# SP-09 — REDOWNLOAD section
+# =========================================================================== #
+#: kwargs :func:`redownload` passes to ``huggingface_hub.snapshot_download``
+#: (ADL-40).  Chosen after inspecting the installed 1.33 signature: no
+#: ``resume_download`` (removed in 1.x — resuming is automatic), no ``token``
+#: (``HF_TOKEN`` / ``hf auth login`` are picked up by huggingface_hub itself and
+#: tokens are never logged).  ``tqdm_class`` is added only when a progress
+#: reporter is supplied and the installed signature supports it.
+SNAPSHOT_DOWNLOAD_KWARGS = ("repo_id", "cache_dir", "revision")
+
+#: test seam: resolved lazily to ``huggingface_hub.snapshot_download`` on first
+#: use (keeps this module import-light and stdlib-only until a download runs).
+snapshot_download: Callable[..., Any] | None = None
+
+
+def _resolve_snapshot_download() -> Callable[..., Any]:
+    """Return the snapshot_download callable (the module-level hook or hf_hub's)."""
+    global snapshot_download
+    fn = snapshot_download
+    if fn is None:
+        from huggingface_hub import snapshot_download as fn  # noqa: PLC0415 - lazy import
+        snapshot_download = fn
+    return fn
+
+
+def _filter_supported_kwargs(
+    fn: Callable[..., Any], wanted: dict[str, Any]
+) -> dict[str, Any]:
+    """Keep only keyword parameters ``fn`` really accepts (version tolerance)."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return dict(wanted)
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return dict(wanted)
+    return {k: v for k, v in wanted.items() if k in params}
+
+
+def _progress_tqdm_class(progress: Callable[..., Any] | None, repo_id: str):
+    """Minimal tqdm-compatible class forwarding ``update(n)`` to ``progress``.
+
+    huggingface_hub 1.33 wraps whatever ``tqdm_class`` it is given in its own
+    ``_AggregatedTqdm`` and builds its two top-level bars through
+    ``_create_progress_bar`` — a class that is not a ``tqdm`` subclass receives
+    plain kwargs (unit/unit_scale/total/initial/desc) and must offer
+    ``update``/``refresh``/``set_description*``/``set_postfix_str``/``close``/
+    context-manager support plus ``n``/``total``/``format_dict`` attributes.
+    Every display method is a no-op (req. 7): bytes go to the reporter as
+    ``progress(done, total, "downloading <repo>")`` (``total`` 0 ⇒ indeterminate).
+    """
+
+    class _RedownloadTqdm:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            self.n = 0
+            self.total = kwargs.get("total") or 0
+            self.desc = kwargs.get("desc") or ""
+            self.format_dict: dict[str, Any] = {}
+
+        def update(self, n: Any = 1) -> None:
+            try:
+                inc = int(n or 0)
+            except (TypeError, ValueError):
+                inc = 0
+            self.n += inc
+            if progress is not None and inc > 0:
+                try:
+                    progress(self.n, self.total, f"downloading {repo_id}")
+                except Exception:  # a broken reporter must never kill a download
+                    pass
+
+        update_transfer = update
+
+        def reset(self, total: Any = None) -> None:
+            self.n = 0
+            if total is not None:
+                self.total = total
+
+        # -- context manager + silent no-ops -------------------------------- #
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb) -> bool:
+            return False
+
+        def __iter__(self):
+            return iter(())
+
+        def __bool__(self) -> bool:
+            return True
+
+        def close(self) -> None:
+            pass
+
+        def refresh(self) -> None:
+            pass
+
+        def display(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def clear(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def set_description(self, desc: Any = None, refresh: bool = True) -> None:
+            pass
+
+        def set_description_str(self, desc: Any = None, refresh: bool = True) -> None:
+            pass
+
+        def set_postfix(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def set_postfix_str(self, s: Any = "", refresh: bool = True) -> None:
+            pass
+
+        def write(self, s: Any, file: Any = None) -> None:
+            pass
+
+    return _RedownloadTqdm
+
+
+@dataclass
+class RedownloadResult:
+    """Outcome of one :func:`redownload` (req. 7).
+
+    ``resumed`` is True when the cache already held ``.incomplete`` blobs for
+    the model before this call (the download continued a partial snapshot);
+    ``downloaded_bytes`` is the cache-dir growth measured around the call;
+    ``error`` carries any failure (``"ExcType: message"``) — never raised.
+    """
+
+    repo_id: str = ""
+    downloaded_bytes: int = 0
+    resumed: bool = False
+    duration_s: float = 0.0
+    error: str | None = None
+
+
+@dataclass
+class RedownloadBatchResult:
+    """Aggregate of a sequential multi-model redownload (UI status line)."""
+
+    models_downloaded: int = 0
+    downloaded_bytes: int = 0
+    duration_s: float = 0.0
+    errors: list[str] = field(default_factory=list)
+    results: list[RedownloadResult] = field(default_factory=list)
+
+
+def _repo_dirname(repo_id: str) -> str:
+    """``models--<org>--<name>`` for a validated repo id (``models--<name>`` if no org)."""
+    org, sep, name = repo_id.partition("/")
+    if sep and org and name:
+        return f"models--{org}--{name}"
+    return f"models--{repo_id}"
+
+
+def _has_incomplete_files(model_dir: Path) -> bool:
+    """True when ``<model_dir>/blobs`` holds any ``*.incomplete`` entry."""
+    try:
+        with os.scandir(model_dir / "blobs") as it:
+            return any(e.name.endswith(".incomplete") for e in it)
+    except OSError:
+        return False
+
+
+def redownload(
+    repo_id: str,
+    cache_dir: str | os.PathLike[str],
+    *,
+    revision: str = "main",
+    progress: Callable[..., None] | None = None,
+    cancel: Any = None,
+) -> RedownloadResult:
+    """Resume/complete one model download through ``huggingface_hub`` (req. 7).
+
+    * ``repo_id`` is validated with ``huggingface_hub.utils.validate_repo_id``
+      — invalid ids raise (``HFValidationError``, a ``ValueError`` subclass);
+    * ``snapshot_download`` is called once with exactly the supported kwargs
+      (:data:`SNAPSHOT_DOWNLOAD_KWARGS` + ``tqdm_class`` when ``progress`` is
+      given and the signature has it) — **never** ``resume_download``;
+    * cancellation: an in-flight ``snapshot_download`` cannot be aborted
+      cleanly, so the token is checked **before** starting (⇒ :class:`Cancelled`)
+      and between models by :func:`redownload_many`; a download that is running
+      finishes (interrupted files stay ``.incomplete`` — recoverable);
+    * offline/network/auth errors are captured into ``RedownloadResult.error``
+      and never raised.  Tokens are never logged (none is passed at all).
+    """
+    from huggingface_hub.utils import validate_repo_id  # noqa: PLC0415 - lazy
+
+    validate_repo_id(repo_id)                    # HFValidationError ⊂ ValueError (req. 7)
+    if cache_dir is None:
+        raise ValueError("redownload needs a cache_dir")
+    cache = Path(cache_dir).expanduser().absolute()
+    result = RedownloadResult(repo_id=repo_id)
+    if cancel is not None and cancel.is_cancelled():
+        raise Cancelled("redownload cancelled before start")
+
+    result.resumed = _has_incomplete_files(cache / _repo_dirname(repo_id))
+
+    fn = _resolve_snapshot_download()
+    wanted: dict[str, Any] = {
+        "repo_id": repo_id,
+        "cache_dir": str(cache),
+        "revision": revision,
+    }
+    if progress is not None:
+        wanted["tqdm_class"] = _progress_tqdm_class(progress, repo_id)
+    kwargs = _filter_supported_kwargs(fn, wanted)
+
+    before = _regular_bytes_under(cache)
+    t0 = time.perf_counter()
+    try:
+        fn(**kwargs)
+    except Exception as exc:                     # offline / auth / repo missing → error field
+        result.error = f"{type(exc).__name__}: {exc}"
+        result.duration_s = time.perf_counter() - t0
+        logger.warning("redownload %s failed: %s", repo_id, result.error)
+        return result
+    result.downloaded_bytes = max(0, _regular_bytes_under(cache) - before)
+    result.duration_s = time.perf_counter() - t0
+    if progress is not None:
+        try:
+            progress(1, 1, f"downloaded {repo_id}")
+        except Exception:                        # pragma: no cover - reporter is caller code
+            pass
+    logger.info(
+        "redownload %s: %s downloaded (resumed=%s) in %.2f s",
+        repo_id, format_bytes(result.downloaded_bytes), result.resumed, result.duration_s,
+    )
+    return result
+
+
+def redownload_many(
+    repo_ids: Sequence[str],
+    cache_dir: str | os.PathLike[str],
+    *,
+    revision: str = "main",
+    progress: Callable[..., None] | None = None,
+    cancel: Any = None,
+) -> RedownloadBatchResult:
+    """Run :func:`redownload` sequentially over ``repo_ids`` (SP-09 convenience).
+
+    Cancellation is checked between models (``cancel.raise_if_cancelled()``);
+    an invalid repo id is recorded as that model's error instead of aborting
+    the whole batch.  ``RedownloadResult.error`` failures never raise.
+    """
+    batch = RedownloadBatchResult()
+    t0 = time.perf_counter()
+    for repo_id in repo_ids:
+        if cancel is not None:
+            cancel.raise_if_cancelled()
+        try:
+            res = redownload(
+                repo_id, cache_dir, revision=revision, progress=progress, cancel=cancel
+            )
+        except Cancelled:
+            raise
+        except ValueError as exc:                # invalid repo id → that model's error
+            res = RedownloadResult(repo_id=repo_id, error=f"ValueError: {exc}")
+        batch.results.append(res)
+        batch.downloaded_bytes += res.downloaded_bytes
+        if res.error:
+            batch.errors.append(f"{res.repo_id}: {res.error}")
+        else:
+            batch.models_downloaded += 1
+    batch.duration_s = time.perf_counter() - t0
+    return batch

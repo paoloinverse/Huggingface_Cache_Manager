@@ -50,7 +50,16 @@ from PySide6.QtWidgets import (
 
 from ..config import Config
 from ..models import CacheScan, CacheState, ModelEntry, MoveStyle
-from ..operations import MoveBatchResult, execute_move, preflight_move
+from ..operations import (
+    DeleteResult,
+    MoveBatchResult,
+    RedownloadBatchResult,
+    execute_delete,
+    execute_move,
+    plan_delete,
+    preflight_move,
+    redownload_many,
+)
 from ..scanner import format_bytes, scan_cache
 from ..workers import OperationWorker, TaskRunner
 from .delegates import (
@@ -791,22 +800,95 @@ class MainWindow(QMainWindow):
             self._on_delete(dlg.build_request())
 
     def _on_delete(self, request) -> None:
-        """STUB (out of scope until SP-09): the dialog deletes nothing itself."""
+        """SP-09 — run a double-confirmed :class:`DeleteRequest` through the op pool.
+
+        Emits ``deleteRequested`` (public signal contract), then submits ONE
+        operation that builds a fresh :func:`plan_delete` (refcounts from disk)
+        and runs :func:`execute_delete` with the request's ``confirmed`` flag —
+        the hard gate: a False flag raises ``DeleteNotConfirmed`` → error box,
+        nothing deleted.  Success: status line ``Deleted N models, X freed`` and
+        a rescan; partial failures are listed in the status line + error box.
+        """
         self.deleteRequested.emit(request)
-        n = len(getattr(request, "models", []) or [])
-        self.statusBar().showMessage(
-            f"Delete {n} model(s): not implemented yet (SP-09)", 8000
-        )
+        models = list(getattr(request, "models", None) or [])
+        if not models:
+            self.statusBar().showMessage("Delete aborted: no models selected.", 8000)
+            return
+        delete_targets = set(getattr(request, "delete_targets", None) or ())
+        confirmed = bool(getattr(request, "confirmed", False))
+        cache_root = self._scan.cache_root if self._scan is not None else None
+
+        def run_delete(reporter, token) -> DeleteResult:
+            plan = plan_delete(
+                models, include_target=False,
+                delete_targets=delete_targets, cache_root=cache_root,
+            )
+            return execute_delete(plan, confirmed=confirmed, progress=reporter, cancel=token)
+
+        def after(result: object) -> None:
+            res = result if isinstance(result, DeleteResult) else DeleteResult()
+            n = len(res.deleted_models)
+            msg = (
+                f"Deleted {n} model{'' if n == 1 else 's'}, "
+                f"{format_bytes(res.freed_bytes)} freed"
+            )
+            if res.errors:
+                msg += f" · {len(res.errors)} error(s)"
+            if res.warnings:
+                msg += f" · {len(res.warnings)} warning(s)"
+            self.statusBar().showMessage(msg, 15000)
+            if res.errors:
+                self._show_error("Delete finished with errors:\n" + "\n".join(res.errors))
+            self.start_scan()   # refresh the tree (deleted models gone, refcounts changed)
+
+        self._after_operation = after
+        worker = self.start_operation(run_delete, label=f"delete {len(models)} model(s)")
+        if worker is None:      # a runner guard fired (busy) — drop the hook again
+            self._after_operation = None
 
     def _on_redownload(self) -> None:
-        """STUB until SP-09 wires ``huggingface_hub.snapshot_download``."""
-        ids = [m.repo_id for m in self.checked_models() if _is_incomplete_or_aborted(m)]
-        if not ids:
+        """SP-09 — resume every checked PARTIAL/ABORTED model via huggingface_hub.
+
+        Emits ``redownloadRequested`` with the repo ids, then submits ONE
+        operation that calls :func:`redownload` sequentially (cancellation is
+        honoured between models — an in-flight download runs to completion),
+        followed by a rescan so the model comes back ``COMPLETE`` (or still
+        ``PARTIAL`` with the new ``.incomplete`` set).  Failures land in
+        ``RedownloadResult.error`` and are surfaced in the status line + error box.
+        """
+        checked = [m for m in self.checked_models() if _is_incomplete_or_aborted(m)]
+        if not checked:
             return
+        ids = [m.repo_id for m in checked]
         self.redownloadRequested.emit(ids)
-        self.statusBar().showMessage(
-            f"Redownload {len(ids)} model(s): not implemented yet (SP-09)", 8000
-        )
+        cache_dir = self._scan.cache_root if self._scan is not None else None
+        if cache_dir is None:
+            self.statusBar().showMessage("Redownload aborted: no cache root.", 8000)
+            return
+
+        def run_batch(reporter, token) -> RedownloadBatchResult:
+            return redownload_many(ids, cache_dir, progress=reporter, cancel=token)
+
+        def after(result: object) -> None:
+            batch = result if isinstance(result, RedownloadBatchResult) else None
+            n = int(getattr(batch, "models_downloaded", 0))
+            msg = (
+                f"Redownloaded {n} model{'' if n == 1 else 's'}, "
+                f"{format_bytes(int(getattr(batch, 'downloaded_bytes', 0)))} in "
+                f"{float(getattr(batch, 'duration_s', 0.0)):.1f} s"
+            )
+            errors = list(getattr(batch, "errors", ()) or ())
+            if errors:
+                msg += f" · {len(errors)} error(s)"
+            self.statusBar().showMessage(msg, 15000)
+            if errors:
+                self._show_error("Redownload finished with errors:\n" + "\n".join(errors))
+            self.start_scan()   # req. 8: the model must come back COMPLETE / re-partial
+
+        self._after_operation = after
+        worker = self.start_operation(run_batch, label=f"redownload {len(ids)} model(s)")
+        if worker is None:
+            self._after_operation = None
 
     def _on_states_clicked(self) -> None:
         self.show_problems()

@@ -6,7 +6,7 @@
 | **Milestones** | M7, M8 |
 | **Depends on** | SP-08 |
 | **Blocks** | SP-10 |
-| **Status** | ☐ Not started |
+| **Status** | ✅ Done (2026-12-17) — see tracking.md LOG |
 
 ## Goal
 Two remaining operations: **permanent, symlink-aware, refcount-safe deletion** with a double confirmation gate, and **resuming incomplete downloads** through `huggingface_hub`.

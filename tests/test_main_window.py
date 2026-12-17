@@ -736,3 +736,166 @@ def test_move_hot_unconfigured_opens_settings_first(make_window, classic_cache,
     w._open_move("hot")
     assert opened == ["settings"]
     assert "not configured" in w.statusBar().currentMessage()
+
+
+
+# --------------------------------------------------------------------------- #
+# SP-09 — delete & redownload wiring (reqs. 8, acceptance)
+# The dialog *modality* is covered by the SP-06/SP-09 suites; these tests drive
+# the confirmed request paths end-to-end on synthetic caches.
+# --------------------------------------------------------------------------- #
+def test_delete_end_to_end_through_engine(make_window, classic_cache):
+    app = QApplication.instance()
+    root = classic_cache.root
+    w = make_window()
+    w.apply_scan(scan_cache(root))
+    entry = _check_one(w, "acme/tiny-bert")
+    rescans: list[int] = []
+    w.start_scan = lambda: rescans.append(1)      # after-hook rescan, stubbed
+
+    from hf_analyst.ui.dialogs import DeleteRequest
+
+    w._on_delete(DeleteRequest(models=[entry], delete_targets=set(), confirmed=True))
+    assert _pump(app, lambda: not w.runner.busy)
+
+    assert not (root / "models--acme--tiny-bert").exists()
+    assert (root / "models--acme--tiny-gpt").is_dir()          # sibling untouched
+    assert rescans == [1]
+    msg = w.statusBar().currentMessage()
+    assert msg.startswith("Deleted 1 model, ") and "freed" in msg
+    assert w.act_rescan.isEnabled() and w.progress_bar.isHidden()
+
+
+def test_delete_external_model_choice_unlinks_target(make_window, external_model_cache):
+    app = QApplication.instance()
+    root = external_model_cache.root
+    w = make_window()
+    scan = scan_cache(root)
+    w.apply_scan(scan)
+    entry = _check_one(w, "acme/moved-model")
+    target = entry.real_path
+    w.start_scan = lambda: None
+
+    from hf_analyst.ui.dialogs import DeleteRequest
+
+    # the dialog's "unlink + delete target data" radio → repo id in delete_targets
+    w._on_delete(DeleteRequest(models=[entry], delete_targets={"acme/moved-model"},
+                               confirmed=True))
+    assert _pump(app, lambda: not w.runner.busy)
+    assert not os.path.lexists(root / "models--acme--moved-model")
+    assert not target.exists()
+
+
+def test_delete_external_model_default_unlinks_only(make_window, external_model_cache):
+    app = QApplication.instance()
+    root = external_model_cache.root
+    w = make_window()
+    w.apply_scan(scan_cache(root))
+    entry = _check_one(w, "acme/moved-model")
+    target = entry.real_path
+    w.start_scan = lambda: None
+
+    from hf_analyst.ui.dialogs import DeleteRequest
+
+    w._on_delete(DeleteRequest(models=[entry], delete_targets=set(), confirmed=True))
+    assert _pump(app, lambda: not w.runner.busy)
+    assert not os.path.lexists(root / "models--acme--moved-model")
+    assert target.is_dir() and (target / "blobs").is_dir()    # data intact
+
+
+def test_delete_unconfirmed_request_is_refused_without_deleting(make_window,
+                                                               classic_cache,
+                                                               monkeypatch):
+    app = QApplication.instance()
+    root = classic_cache.root
+    w = make_window()
+    w.apply_scan(scan_cache(root))
+    entry = _check_one(w, "acme/tiny-bert")
+    captured: list[str] = []
+    monkeypatch.setattr(w, "_show_error", captured.append)
+    rescans: list[int] = []
+    w.start_scan = lambda: rescans.append(1)
+
+    from hf_analyst.ui.dialogs import DeleteRequest
+
+    w._on_delete(DeleteRequest(models=[entry], delete_targets=set(), confirmed=False))
+    assert _pump(app, lambda: bool(captured) and not w.runner.busy)
+
+    assert "DeleteNotConfirmed" in captured[0]
+    assert (root / "models--acme--tiny-bert").is_dir()          # nothing deleted
+    assert rescans == []
+    assert w.act_rescan.isEnabled() and w.progress_bar.isHidden()
+
+
+def test_redownload_wiring_runs_per_model_and_rescans(make_window, partial_cache,
+                                                      monkeypatch):
+    import hf_analyst.operations as op_module
+
+    app = QApplication.instance()
+    root = partial_cache.root
+    calls: list[dict] = []
+
+    def fake_snapshot_download(repo_id, *, cache_dir=None, revision=None, tqdm_class=None):
+        calls.append({"repo_id": repo_id, "cache_dir": cache_dir, "revision": revision})
+        model_dir = Path(cache_dir) / "models--acme--half-downloaded"
+        for inc in model_dir.glob("blobs/*.incomplete"):
+            inc.unlink()
+        for lock in (Path(cache_dir) / ".locks" / "models--acme--half-downloaded").glob("*.lock"):
+            lock.unlink()
+
+    monkeypatch.setattr(op_module, "snapshot_download", fake_snapshot_download)
+
+    w = make_window()
+    scan = scan_cache(root)
+    assert scan.models[0].state is CacheState.PARTIAL
+    w.apply_scan(scan)
+    w.source_model.set_checked(["acme/half-downloaded"])
+    assert w.act_redownload.isEnabled()
+
+    seen_ids: list[list[str]] = []
+    w.redownloadRequested.connect(lambda ids: seen_ids.append(list(ids)))
+    rescans: list[int] = []
+    w.start_scan = lambda: rescans.append(1)
+
+    w._on_redownload()
+    assert _pump(app, lambda: not w.runner.busy)
+
+    assert seen_ids == [["acme/half-downloaded"]]
+    assert calls == [{"repo_id": "acme/half-downloaded",
+                      "cache_dir": str(root), "revision": "main"}]
+    assert rescans == [1]
+    msg = w.statusBar().currentMessage()
+    assert msg.startswith("Redownloaded 1 model, ") and " in " in msg
+    # the partial markers are gone → a fresh scan reports COMPLETE (req. 8)
+    assert scan_cache(root).models[0].state is CacheState.COMPLETE
+
+
+def test_redownload_failure_surfaces_error_box_and_still_rescans(make_window,
+                                                                 partial_cache,
+                                                                 monkeypatch):
+    import hf_analyst.operations as op_module
+
+    app = QApplication.instance()
+    root = partial_cache.root
+
+    def offline(repo_id, *, cache_dir=None, revision=None, tqdm_class=None):
+        raise ConnectionError("network unreachable")
+
+    monkeypatch.setattr(op_module, "snapshot_download", offline)
+    w = make_window()
+    w.apply_scan(scan_cache(root))
+    w.source_model.set_checked(["acme/half-downloaded"])
+    captured: list[str] = []
+    monkeypatch.setattr(w, "_show_error", captured.append)
+    rescans: list[int] = []
+    w.start_scan = lambda: rescans.append(1)
+
+    w._on_redownload()
+    assert _pump(app, lambda: bool(captured) and not w.runner.busy)
+
+    assert "ConnectionError" in captured[0] and "network unreachable" in captured[0]
+    assert "error(s)" in w.statusBar().currentMessage()
+    assert rescans == [1]
+    # nothing was deleted by the failed redownload
+    assert (root / "models--acme--half-downloaded").is_dir()
+    assert w.act_rescan.isEnabled() and w.progress_bar.isHidden()
