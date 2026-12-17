@@ -427,3 +427,9 @@
 - **Files added:** `subplans/SP-11-multi-root-model-config-discovery.md`, `subplans/SP-12-folder-scanners-multi-root-scan.md`, `subplans/SP-13-multi-root-tree-model-delegates.md`, `subplans/SP-14-mainwindow-multi-root-ui-operations.md`, `subplans/SP-15-cli-docs-multi-root-e2e.md`; modified: `subplans/00-index.md` (waves 5–7, contracts, empirical locations, handoffs), this tracking log. No source/test code changed in this planning step.
 - **Plan verification:** all five subplans have Field table, Goal, Read first, Deliverables, numbered Requirements, Acceptance criteria, Test plan, Out of scope, Risks & notes, Handoff; dependency chain SP-11 → SP-12 → SP-13 → SP-14 → SP-15 matches index; no code touched so test count remains 526 passed.
 - **STATE:** SP-00 ✅ · SP-01 ✅ · SP-02 ✅ · SP-03 ✅ · SP-04 ✅ · SP-05 ✅ · SP-06 ✅ · SP-07 ✅ · SP-08 ✅ · SP-09 ✅ · SP-10 ✅ · SP-11 📋 · SP-12 📋 · SP-13 📋 · SP-14 📋 · SP-15 📋 · M1..M9: 9/9 · tests: 526 passed · venv: py3.12.3, PySide6-Essentials 6.12.1, hf_hub 1.33.0, pytest 9.2.0
+
+
+### 2026-12-17 · GIT · Multi-tree subplans committed & pushed
+
+- **Did:** commit `98944a7` "PLAN: multi-cache-tree support (subplans SP-11..SP-15 + index + tracking)" pushed to origin/main (`deaa517..98944a7`): new `subplans/SP-11-multi-root-model-config-discovery.md`, `SP-12-folder-scanners-multi-root-scan.md`, `SP-13-multi-root-tree-model-delegates.md`, `SP-14-mainwindow-multi-root-ui-operations.md`, `SP-15-cli-docs-multi-root-e2e.md`; modified `subplans/00-index.md` (waves 5–7, new contracts, empirical Unsloth/LM Studio paths, handoffs) and this tracking log (PLAN entry with ADL-45…50).
+- **STATE:** SP-00 ✅ · SP-01 ✅ · SP-02 ✅ · SP-03 ✅ · SP-04 ✅ · SP-05 ✅ · SP-06 ✅ · SP-07 ✅ · SP-08 ✅ · SP-09 ✅ · SP-10 ✅ (pushed `34669bd`) · SP-11 📋 · SP-12 📋 · SP-13 📋 · SP-14 📋 · SP-15 📋 (planned, pushed `98944a7`) · M1..M9: 9/9 · tests: 526 passed
