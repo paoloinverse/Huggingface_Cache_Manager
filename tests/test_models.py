@@ -12,13 +12,19 @@ from hf_analyst.models import (
     CacheScan,
     CacheState,
     FileEntry,
+    LayoutKind,
     LinkStatus,
     ModelEntry,
+    ModelRoot,
     MountInfo,
     MoveStyle,
+    RootKind,
     StorageTier,
     SymlinkChain,
     SymlinkHop,
+    group_models_by_root,
+    models_in_root,
+    root_for_model,
 )
 
 
@@ -239,3 +245,221 @@ def test_model_entry_to_dict_from_dict_round_trip():
     m2 = ModelEntry.from_dict(m.to_dict())
     assert m2 == m
     assert m2.repo_id == "unsloth/m"
+
+
+# --------------------------------------------------------------------------- #
+# SP-11 — multi-root data model
+# --------------------------------------------------------------------------- #
+def test_root_kind_and_layout_enums_are_str_values():
+    assert [k.value for k in RootKind] == [
+        "hf_cache", "hf_cache_external", "unsloth", "lmstudio", "models_folder",
+    ]
+    assert [l.value for l in LayoutKind] == [
+        "hf_hub", "publisher_model", "flat", "unknown",
+    ]
+    for enum_cls in (RootKind, LayoutKind):
+        for member in enum_cls:
+            assert isinstance(member, str)
+    assert json.dumps({"kind": RootKind.UNSLOTH, "layout": LayoutKind.FLAT}) == (
+        '{"kind": "unsloth", "layout": "flat"}'
+    )
+
+
+def test_model_root_defaults_display_names_and_hf_layout():
+    r = ModelRoot(id="hf_cache:abc", kind=RootKind.HF_CACHE, path=Path("/hub"))
+    assert r.label == "" and r.source == ""
+    assert r.enabled is True and r.user_defined is False and r.exists is False
+    assert r.real_path is None and r.layout is LayoutKind.UNKNOWN
+    assert r.read_only is False and r.mount is None
+    assert (r.model_count, r.total_unique_bytes, r.total_logical_bytes) == (0, 0, 0)
+    assert r.warnings == [] and r.problems == []
+    assert r.display_name == "Hugging Face cache"
+    assert r.is_hf_layout is False
+    r.layout = LayoutKind.HF_HUB
+    assert r.is_hf_layout is True
+
+    expected = {
+        RootKind.HF_CACHE: "Hugging Face cache",
+        RootKind.HF_CACHE_EXTERNAL: "External HF cache",
+        RootKind.UNSLOTH: "Unsloth Studio models",
+        RootKind.LMSTUDIO: "LM Studio models",
+        RootKind.MODELS_FOLDER: "Models folder",
+    }
+    for kind, name in expected.items():
+        assert ModelRoot(id="x", kind=kind).display_name == name
+    assert ModelRoot(id="x", kind=RootKind.LMSTUDIO, label="My LM Studio").display_name == "My LM Studio"
+
+
+def test_model_root_json_round_trip_full():
+    root = ModelRoot(
+        id="lmstudio:0123456789",
+        kind=RootKind.LMSTUDIO,
+        path=Path("/home/u/.lmstudio/models"),
+        label="LM Studio models",
+        source="lmstudio:settings",
+        enabled=False,
+        user_defined=True,
+        exists=True,
+        real_path=Path("/data/lm/models"),
+        layout=LayoutKind.PUBLISHER_MODEL,
+        read_only=True,
+        mount=MountInfo(device="/dev/sdb1", mountpoint=Path("/data"), fstype="ext4",
+                        options=("ro",), read_only=True),
+        model_count=3,
+        total_unique_bytes=1234,
+        total_logical_bytes=2345,
+        warnings=["nested inside X"],
+        problems=["path is not readable"],
+    )
+    restored = ModelRoot.from_dict(root.to_dict())
+    assert restored == root
+    assert restored.kind is RootKind.LMSTUDIO
+    assert restored.layout is LayoutKind.PUBLISHER_MODEL
+    assert isinstance(restored.path, Path) and isinstance(restored.real_path, Path)
+    assert isinstance(restored.mount, MountInfo)
+
+
+def test_model_root_from_dict_tolerates_missing_unknown_and_bad_enum():
+    r = ModelRoot.from_dict({
+        "id": "x:1",
+        "path": "/p",
+        "kind": "not-a-kind",
+        "layout": "not-a-layout",
+        "future_field": 123,
+    })
+    assert r.kind is RootKind.HF_CACHE
+    assert r.layout is LayoutKind.UNKNOWN
+    assert r.id == "x:1" and r.path == Path("/p")
+    assert r.enabled is True
+    assert len(r.warnings) == 2  # bad kind + bad layout recorded
+    minimal = ModelRoot.from_dict({})
+    assert minimal.kind is RootKind.HF_CACHE and minimal.path is None
+
+
+def test_model_entry_new_fields_default_and_round_trip():
+    m = ModelEntry(org="o", name="m")
+    assert m.root_id == ""
+    assert m.root_kind is RootKind.HF_CACHE
+    assert m.layout is LayoutKind.HF_HUB
+
+    tagged = ModelEntry(
+        repo_id="pub/model",
+        root_id="models_folder:abcdef0123",
+        root_kind=RootKind.MODELS_FOLDER,
+        layout=LayoutKind.PUBLISHER_MODEL,
+    )
+    d = tagged.to_dict()
+    assert d["root_kind"] == "models_folder"
+    assert d["layout"] == "publisher_model"
+    assert ModelEntry.from_dict(d) == tagged
+
+
+def test_model_entry_old_json_without_new_keys_gets_hf_defaults():
+    old = {"repo_id": "unsloth/m", "state": "complete", "size_logical": 10}
+    m = ModelEntry.from_dict(old)
+    assert m.root_id == ""
+    assert m.root_kind is RootKind.HF_CACHE
+    assert m.layout is LayoutKind.HF_HUB
+    # invalid enum strings fall back instead of raising
+    bad = ModelEntry.from_dict({"repo_id": "a/b", "root_kind": "junk", "layout": "junk"})
+    assert bad.root_kind is RootKind.HF_CACHE and bad.layout is LayoutKind.HF_HUB
+
+
+def test_blob_ref_root_id_default_round_trip_and_old_json():
+    b = BlobRef(path=Path("/hub/blobs/aa/bb"))
+    assert b.root_id == ""
+    assert b.to_dict()["root_id"] == ""
+    tagged = BlobRef(path=Path("/hub/blobs/aa/bb"), root_id="hf_cache:0123456789")
+    assert BlobRef.from_dict(tagged.to_dict()) == tagged
+    old = {"path": "/hub/blobs/aa/bb", "size": 5}
+    assert BlobRef.from_dict(old).root_id == ""
+
+
+def test_cache_scan_roots_round_trip_and_old_json():
+    root = ModelRoot(
+        id="hf_cache:0123456789", kind=RootKind.HF_CACHE, path=Path("/hub"),
+        exists=True, real_path=Path("/hub"), layout=LayoutKind.HF_HUB,
+        model_count=1, total_unique_bytes=10, total_logical_bytes=10,
+    )
+    model = ModelEntry(
+        repo_id="unsloth/m", root_id=root.id, root_kind=RootKind.HF_CACHE,
+        layout=LayoutKind.HF_HUB, size_logical=10,
+    )
+    scan = CacheScan(
+        cache_root=Path("/hub"), roots=[root], models=[model],
+        hub_blobs=[BlobRef(path=Path("/hub/blobs/aa/x"), size=10, root_id=root.id)],
+    )
+    restored = CacheScan.from_json(scan.to_json())
+    assert restored == scan
+    assert restored.roots[0].id == root.id
+    assert restored.models[0].root_id == root.id
+    assert restored.hub_blobs[0].root_id == root.id
+    assert isinstance(restored.roots[0], ModelRoot)
+
+    # old JSON without roots/new keys loads with HF defaults
+    old_json = json.dumps({
+        "cache_root": "/hub",
+        "models": [{"repo_id": "unsloth/m", "state": "complete"}],
+        "hub_blobs": [{"path": "/hub/blobs/aa/x"}],
+    })
+    legacy = CacheScan.from_json(old_json)
+    assert legacy.roots == []
+    assert legacy.models[0].root_kind is RootKind.HF_CACHE
+    assert legacy.models[0].layout is LayoutKind.HF_HUB
+    assert legacy.hub_blobs[0].root_id == ""
+
+
+def test_root_for_model_by_id_fallback_path_and_legacy():
+    primary = ModelRoot(id="hf_cache:aaa", kind=RootKind.HF_CACHE,
+                        path=Path("/hub"), real_path=Path("/hub"))
+    nested = ModelRoot(id="models_folder:bbb", kind=RootKind.MODELS_FOLDER,
+                       path=Path("/hub/sub"), real_path=Path("/hub/sub"))
+    scan = CacheScan(cache_root=Path("/hub"), roots=[primary, nested])
+
+    by_id = ModelEntry(repo_id="o/m", root_id="models_folder:bbb", path=Path("/elsewhere"))
+    assert root_for_model(scan, by_id) is nested
+
+    # empty/unknown root_id falls back to longest containing real_path
+    by_path = ModelEntry(repo_id="o/m", path=Path("/hub/sub/models--o--m"),
+                         real_path=Path("/hub/sub/models--o--m"))
+    assert root_for_model(scan, by_path) is nested
+    in_primary = ModelEntry(repo_id="o/n", path=Path("/hub/models--o--n"),
+                            real_path=Path("/hub/models--o--n"))
+    assert root_for_model(scan, in_primary) is primary
+    unknown = ModelEntry(repo_id="o/x", path=Path("/other/models--o--x"),
+                         real_path=Path("/other/models--o--x"))
+    assert root_for_model(scan, unknown) is None
+
+    # legacy scan without roots → None even with root_id set
+    legacy_scan = CacheScan(cache_root=Path("/hub"))
+    assert root_for_model(legacy_scan, by_id) is None
+
+
+def test_models_in_root_and_group_models_by_root():
+    r1 = ModelRoot(id="r1", kind=RootKind.HF_CACHE, path=Path("/a"))
+    r2 = ModelRoot(id="r2", kind=RootKind.LMSTUDIO, path=Path("/b"))
+    scan = CacheScan(
+        cache_root=Path("/a"),
+        roots=[r1, r2],
+        models=[
+            ModelEntry(repo_id="o/one", root_id="r1"),
+            ModelEntry(repo_id="o/ghost", root_id="unknown-root"),
+            ModelEntry(repo_id="o/untagged"),
+            ModelEntry(repo_id="o/two", root_id="r2"),
+        ],
+    )
+    assert [m.repo_id for m in models_in_root(scan, "r1")] == ["o/one"]
+    assert models_in_root(scan, "r2")[0].repo_id == "o/two"
+    assert models_in_root(scan, "nope") == []
+
+    groups = group_models_by_root(scan)
+    assert list(groups) == ["r1", "r2", ""]  # roots order, unknown last under ""
+    assert [m.repo_id for m in groups["r1"]] == ["o/one"]
+    assert [m.repo_id for m in groups["r2"]] == ["o/two"]
+    assert [m.repo_id for m in groups[""] ] == ["o/ghost", "o/untagged"]
+
+    # every discovered root gets a key even without models; legacy scan → one "" group
+    empty = CacheScan(cache_root=Path("/a"), roots=[r1, r2], models=[])
+    assert list(group_models_by_root(empty)) == ["r1", "r2"]
+    legacy = CacheScan(models=[ModelEntry(repo_id="o/m")])
+    assert list(group_models_by_root(legacy)) == [""]

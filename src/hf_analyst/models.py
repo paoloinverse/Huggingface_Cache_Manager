@@ -19,6 +19,7 @@ Do not rename existing fields without appending an ADL entry to tracking.md.
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass, field, fields as _dataclass_fields
 from datetime import datetime
 from enum import Enum
@@ -30,13 +31,19 @@ __all__ = [
     "LinkStatus",
     "StorageTier",
     "MoveStyle",
+    "RootKind",
+    "LayoutKind",
     "MountInfo",
     "SymlinkHop",
     "SymlinkChain",
     "BlobRef",
     "FileEntry",
+    "ModelRoot",
     "ModelEntry",
     "CacheScan",
+    "root_for_model",
+    "models_in_root",
+    "group_models_by_root",
 ]
 
 
@@ -94,6 +101,35 @@ class MoveStyle(str, Enum):
     PRUNE = "prune"      # Prune & Move: copy resolved files, detach from HF cache
 
 
+class RootKind(str, Enum):
+    """Which kind of cache tree / model storage a root represents (SP-11)."""
+
+    HF_CACHE = "hf_cache"                    # primary Hugging Face hub cache
+    HF_CACHE_EXTERNAL = "hf_cache_external"  # user-added extra HF-style cache
+    UNSLOTH = "unsloth"                      # Unsloth Studio / Desktop storage
+    LMSTUDIO = "lmstudio"                    # LM Studio models folder
+    MODELS_FOLDER = "models_folder"          # arbitrary model-storage folder
+
+
+class LayoutKind(str, Enum):
+    """On-disk arrangement of a root or model directory (SP-11/SP-12)."""
+
+    HF_HUB = "hf_hub"                    # models--* dirs / blobs/ (classic or shared)
+    PUBLISHER_MODEL = "publisher_model"  # <publisher>/<model>/files…
+    FLAT = "flat"                        # <model>/files…
+    UNKNOWN = "unknown"                  # not classified (yet)
+
+
+def _enum_or(enum_cls, value, default):
+    """Best-effort enum coercion: unknown values fall back to ``default``."""
+    if isinstance(value, enum_cls):
+        return value
+    try:
+        return enum_cls(value)
+    except (ValueError, TypeError):
+        return default
+
+
 # --------------------------------------------------------------------------- #
 # Frozen value objects
 # --------------------------------------------------------------------------- #
@@ -136,6 +172,116 @@ class MountInfo:
         )
 
 
+@dataclass
+class ModelRoot:
+    """One cache tree / model storage root (SP-11).
+
+    Mutable (discovery and scans fill the facts progressively) with a JSON
+    round-trip via :meth:`to_dict` / :meth:`from_dict`.  New fields must always
+    be appended with defaults so old JSON keeps loading.
+    """
+
+    id: str = ""
+    kind: RootKind = RootKind.HF_CACHE
+    path: Path | None = None
+    label: str = ""
+    source: str = ""                # detection rule, e.g. "env:HF_HUB_CACHE", "user"
+    enabled: bool = True
+    user_defined: bool = False
+    exists: bool = False
+    real_path: Path | None = None
+    layout: LayoutKind = LayoutKind.UNKNOWN
+    read_only: bool = False
+    mount: MountInfo | None = None
+    model_count: int = 0
+    total_unique_bytes: int = 0
+    total_logical_bytes: int = 0
+    warnings: list[str] = field(default_factory=list)
+    problems: list[str] = field(default_factory=list)
+
+    _DEFAULT_LABELS = {
+        RootKind.HF_CACHE: "Hugging Face cache",
+        RootKind.HF_CACHE_EXTERNAL: "External HF cache",
+        RootKind.UNSLOTH: "Unsloth Studio models",
+        RootKind.LMSTUDIO: "LM Studio models",
+        RootKind.MODELS_FOLDER: "Models folder",
+    }
+
+    @property
+    def display_name(self) -> str:
+        """User-facing label: explicit ``label`` or the per-kind default."""
+        if self.label:
+            return self.label
+        kind = self.kind if isinstance(self.kind, RootKind) else _enum_or(RootKind, self.kind, RootKind.HF_CACHE)
+        return self._DEFAULT_LABELS.get(kind, "Models folder")
+
+    @property
+    def is_hf_layout(self) -> bool:
+        """True when this root uses the HF hub layout (``models--*`` + blobs)."""
+        layout = self.layout if isinstance(self.layout, LayoutKind) else _enum_or(LayoutKind, self.layout, LayoutKind.UNKNOWN)
+        return layout is LayoutKind.HF_HUB
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "kind": self.kind.value if isinstance(self.kind, Enum) else str(self.kind),
+            "path": str(self.path) if self.path is not None else None,
+            "label": self.label,
+            "source": self.source,
+            "enabled": self.enabled,
+            "user_defined": self.user_defined,
+            "exists": self.exists,
+            "real_path": str(self.real_path) if self.real_path is not None else None,
+            "layout": self.layout.value if isinstance(self.layout, Enum) else str(self.layout),
+            "read_only": self.read_only,
+            "mount": self.mount.to_dict() if self.mount is not None else None,
+            "model_count": self.model_count,
+            "total_unique_bytes": self.total_unique_bytes,
+            "total_logical_bytes": self.total_logical_bytes,
+            "warnings": list(self.warnings),
+            "problems": list(self.problems),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "ModelRoot":
+        """Tolerant build: unknown keys ignored, missing keys defaulted."""
+        if not isinstance(data, dict):
+            data = {}
+        warns: list[str] = []
+        kind_raw = data.get("kind", RootKind.HF_CACHE.value)
+        kind = _enum_or(RootKind, kind_raw, RootKind.HF_CACHE)
+        if not isinstance(kind_raw, (RootKind, str)) or (isinstance(kind_raw, str) and kind.value != kind_raw):
+            warns.append(f"unknown root kind {kind_raw!r}")
+        layout_raw = data.get("layout", LayoutKind.UNKNOWN.value)
+        layout = _enum_or(LayoutKind, layout_raw, LayoutKind.UNKNOWN)
+        if not isinstance(layout_raw, (LayoutKind, str)) or (isinstance(layout_raw, str) and layout.value != layout_raw):
+            warns.append(f"unknown root layout {layout_raw!r}")
+        path = data.get("path")
+        real_path = data.get("real_path")
+        mount = data.get("mount")
+        warnings = [str(w) for w in data.get("warnings", ()) or ()] + warns
+        problems = [str(p) for p in data.get("problems", ()) or ()]
+        return cls(
+            id=str(data.get("id", "") or ""),
+            kind=kind,
+            path=Path(path) if path is not None else None,
+            label=str(data.get("label", "") or ""),
+            source=str(data.get("source", "") or ""),
+            enabled=bool(data.get("enabled", True)),
+            user_defined=bool(data.get("user_defined", False)),
+            exists=bool(data.get("exists", False)),
+            real_path=Path(real_path) if real_path is not None else None,
+            layout=layout,
+            read_only=bool(data.get("read_only", False)),
+            mount=MountInfo.from_dict(mount) if isinstance(mount, dict) else None,
+            model_count=int(data.get("model_count", 0) or 0),
+            total_unique_bytes=int(data.get("total_unique_bytes", 0) or 0),
+            total_logical_bytes=int(data.get("total_logical_bytes", 0) or 0),
+            warnings=warnings,
+            problems=problems,
+        )
+
+
 @dataclass(frozen=True)
 class SymlinkHop:
     """A single step of a symlink chain."""
@@ -157,6 +303,8 @@ class BlobRef:
     shared: bool = False                     # referenced by more than one model
     is_incomplete: bool = False              # a *.incomplete download still in flight
     is_hub_blob: bool = False                # lives under hub/blobs/<xx>/ (shared store)
+    # ADL-45 (SP-11): owning root id — appended last so old constructors/JSON work.
+    root_id: str = ""
 
     def to_dict(self) -> dict:
         return {
@@ -167,6 +315,7 @@ class BlobRef:
             "shared": self.shared,
             "is_incomplete": self.is_incomplete,
             "is_hub_blob": self.is_hub_blob,
+            "root_id": self.root_id,
         }
 
     @classmethod
@@ -179,6 +328,7 @@ class BlobRef:
             shared=bool(data.get("shared", False)),
             is_incomplete=bool(data.get("is_incomplete", False)),
             is_hub_blob=bool(data.get("is_hub_blob", False)),
+            root_id=str(data.get("root_id", "") or ""),
         )
 
 
@@ -367,6 +517,11 @@ class ModelEntry:
     # never influences ``state``.  Appended last so positional construction of
     # the earlier fields keeps working.
     stale_locks: list[str] = field(default_factory=list)
+    # ADL-45 (SP-11): multi-root identity — appended with HF defaults so old
+    # scans/JSON and positional construction keep working.
+    root_id: str = ""
+    root_kind: RootKind = RootKind.HF_CACHE
+    layout: LayoutKind = LayoutKind.HF_HUB
 
     def __post_init__(self) -> None:
         # Keep repo_id / org / name consistent however they were provided.
@@ -434,6 +589,10 @@ class ModelEntry:
                 v = CacheState(v)
             elif k == "storage_tier":
                 v = StorageTier(v)
+            elif k == "root_kind":
+                v = _enum_or(RootKind, v, RootKind.HF_CACHE)
+            elif k == "layout":
+                v = _enum_or(LayoutKind, v, LayoutKind.HF_HUB)
             elif k in ("path", "real_path") and v is not None:
                 v = Path(v)
             elif k == "mount" and v is not None:
@@ -462,6 +621,9 @@ class CacheScan:
     warnings: list[str] = field(default_factory=list)
     read_only: bool = False
     source: str = ""                    # e.g. "env:HF_HUB_CACHE", "config", "default"
+    # ADL-45 (SP-11): every discovered tree in the scan, appended last; old
+    # scans without roots load with ``[]``.
+    roots: list[ModelRoot] = field(default_factory=list)
 
     # -- JSON round-trip ------------------------------------------------------ #
     def to_dict(self) -> dict:
@@ -478,6 +640,7 @@ class CacheScan:
             "warnings": list(self.warnings),
             "read_only": self.read_only,
             "source": self.source,
+            "roots": [r.to_dict() for r in self.roots],
         }
         return d
 
@@ -501,8 +664,79 @@ class CacheScan:
             warnings=[str(w) for w in data.get("warnings", ()) or ()],
             read_only=bool(data.get("read_only", False)),
             source=str(data.get("source", "")),
+            roots=[ModelRoot.from_dict(r) for r in data.get("roots", ()) or () if isinstance(r, dict)],
         )
 
     @classmethod
     def from_json(cls, text: str) -> "CacheScan":
         return cls.from_dict(json.loads(text))
+
+
+# --------------------------------------------------------------------------- #
+# multi-root helpers (SP-11 req. 5) — re-exported by ``roots.py``
+# --------------------------------------------------------------------------- #
+def root_for_model(scan: CacheScan, model: ModelEntry) -> ModelRoot | None:
+    """The :class:`ModelRoot` owning ``model`` (``None`` for legacy scans).
+
+    Primary lookup is ``model.root_id``; when that is empty or unknown the
+    root whose real path contains ``model.real_path`` (longest prefix wins)
+    is returned.  Scans without ``roots`` yield ``None``.
+    """
+    roots = list(getattr(scan, "roots", None) or ())
+    if not roots:
+        return None
+    if model.root_id:
+        for r in roots:
+            if r.id == model.root_id:
+                return r
+    target = model.real_path if model.real_path is not None else model.path
+    if target is None:
+        return None
+    try:
+        target_abs = Path(os.path.abspath(str(target)))
+    except (OSError, ValueError, RuntimeError):
+        return None
+    best: ModelRoot | None = None
+    best_depth = -1
+    for r in roots:
+        base = r.real_path if r.real_path is not None else r.path
+        if base is None:
+            continue
+        try:
+            base_abs = Path(os.path.abspath(str(base)))
+            if target_abs == base_abs or target_abs.is_relative_to(base_abs):
+                depth = len(base_abs.parts)
+                if depth > best_depth:
+                    best, best_depth = r, depth
+        except (OSError, ValueError, RuntimeError):
+            continue
+    return best
+
+
+def models_in_root(scan: CacheScan, root_id: str) -> list[ModelEntry]:
+    """Models tagged with ``root_id`` (exact match; ``""`` = legacy/untagged)."""
+    rid = root_id or ""
+    return [m for m in scan.models if (m.root_id or "") == rid]
+
+
+def group_models_by_root(scan: CacheScan) -> dict[str, list[ModelEntry]]:
+    """Group ``scan.models`` by ``root_id`` in ``scan.roots`` order.
+
+    Unknown / untagged models come last under the ``""`` key (so a legacy scan
+    without roots still yields one group).  Every discovered root gets a key,
+    even when it has no models.
+    """
+    roots = list(getattr(scan, "roots", None) or ())
+    groups: dict[str, list[ModelEntry]] = {}
+    for r in roots:
+        groups.setdefault(r.id, [])
+    rest: list[ModelEntry] = []
+    for m in scan.models:
+        rid = m.root_id or ""
+        if rid and rid in groups:
+            groups[rid].append(m)
+        else:
+            rest.append(m)
+    if rest:
+        groups[""] = groups.get("", []) + rest
+    return groups

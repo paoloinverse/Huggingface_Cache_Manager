@@ -41,11 +41,19 @@ def test_defaults():
     assert cfg.default_move_style is MoveStyle.SYMLINK
     assert cfg.cache_root_override is None
     assert cfg.column_widths == []
+    # SP-11 multi-root defaults
+    assert cfg.unsloth_models_path is None
+    assert cfg.lmstudio_models_path is None
+    assert cfg.extra_roots == []
+    assert cfg.auto_roots is True
+    assert cfg.disabled_root_ids == []
     d = cfg.to_dict()
     expected_keys = {
         "version", "cache_root_override", "hot_storage_path", "cold_storage_path",
         "last_custom_move_dir", "default_move_style", "window_geometry", "window_state",
         "column_widths", "window_splitter_sizes",
+        "unsloth_models_path", "lmstudio_models_path", "extra_roots",
+        "auto_roots", "disabled_root_ids",
     }
     assert set(d) == expected_keys  # exact JSON schema, no extras
     assert d["default_move_style"] == "symlink"
@@ -336,3 +344,152 @@ def test_reset_restores_defaults(tmp_path):
     cfg.reset()
     assert cfg == Config()
     assert cfg.extra == {} and cfg.load_warnings == []
+
+
+# --------------------------------------------------------------------------- #
+# SP-11 — multi-root config schema
+# --------------------------------------------------------------------------- #
+def test_sp11_new_fields_round_trip():
+    cfg = Config(
+        unsloth_models_path="/data/unsloth-models",
+        lmstudio_models_path="/data/lmstudio-models",
+        extra_roots=[
+            {"kind": "hf_cache_external", "path": "/mnt/other/hub", "label": "Other hub", "enabled": True},
+            {"kind": "models_folder", "path": "/data/models"},
+        ],
+        auto_roots=False,
+        disabled_root_ids=["lmstudio:0123456789"],
+    )
+    restored = Config.from_dict(cfg.to_dict())
+    assert restored == cfg
+    assert restored.extra_roots == cfg.extra_roots
+    assert restored.auto_roots is False
+    assert restored.disabled_root_ids == ["lmstudio:0123456789"]
+    assert restored.load_warnings == []
+
+
+def test_sp11_old_config_json_loads_with_defaults():
+    old = {
+        "version": 1,
+        "cache_root_override": None,
+        "hot_storage_path": "/fast",
+        "default_move_style": "prune",
+    }
+    cfg = Config.from_dict(old)
+    assert cfg.hot_storage_path == "/fast"
+    assert cfg.unsloth_models_path is None
+    assert cfg.lmstudio_models_path is None
+    assert cfg.extra_roots == []
+    assert cfg.auto_roots is True
+    assert cfg.disabled_root_ids == []
+    assert cfg.load_warnings == []
+
+
+def test_sp11_extra_roots_invalid_entries_dropped_with_warnings():
+    cfg = Config.from_dict({
+        "extra_roots": [
+            {"kind": "models_folder", "path": "/ok"},          # valid
+            {"kind": "hf_cache", "path": "/nope"},             # primary kind not addable
+            {"kind": "bogus", "path": "/nope"},                # bad kind
+            {"kind": "models_folder", "path": ""},             # empty path
+            {"kind": "models_folder"},                          # missing path
+            "not-a-dict",                                        # non-dict
+            {"kind": "lmstudio", "path": "/x", "label": 42, "enabled": "yes"},  # bad optionals
+        ]
+    })
+    assert cfg.extra_roots == [
+        {"kind": "models_folder", "path": "/ok"},
+        {"kind": "lmstudio", "path": "/x"},
+    ]
+    assert len(cfg.load_warnings) >= 6
+    # still round-trips cleanly
+    assert Config.from_dict(cfg.to_dict()) == cfg
+
+
+def test_sp11_wrong_types_for_new_fields_fall_back_with_warnings():
+    cfg = Config.from_dict({
+        "auto_roots": "yes",
+        "extra_roots": "not-a-list",
+        "disabled_root_ids": "nope",
+        "unsloth_models_path": 42,
+        "lmstudio_models_path": ["/x"],
+    })
+    assert cfg.auto_roots is True
+    assert cfg.extra_roots == []
+    assert cfg.disabled_root_ids == []
+    assert cfg.unsloth_models_path is None
+    assert cfg.lmstudio_models_path is None
+    for key in ("auto_roots", "extra_roots", "disabled_root_ids",
+                "unsloth_models_path", "lmstudio_models_path"):
+        assert any(key in w for w in cfg.load_warnings), key
+
+
+def test_sp11_disabled_root_ids_non_strings_dropped():
+    cfg = Config.from_dict({"disabled_root_ids": ["ok:1", 7, None, ""]})
+    assert cfg.disabled_root_ids == ["ok:1", ""]
+    assert len(cfg.load_warnings) == 2
+
+
+def test_sp11_validate_reports_new_root_problems(tmp_path):
+    a_file = tmp_path / "afile"
+    a_file.write_text("x", encoding="utf-8")
+    outer = tmp_path / "outer"
+    inner = outer / "inner"
+    inner.mkdir(parents=True)
+    cfg = Config(
+        cache_root_override=str(tmp_path),
+        unsloth_models_path=str(tmp_path / "missing-unsloth"),
+        lmstudio_models_path=str(a_file),
+        extra_roots=[
+            {"kind": "models_folder", "path": str(outer)},   # nested with inner
+            {"kind": "models_folder", "path": str(inner)},
+            {"kind": "models_folder", "path": str(tmp_path)},  # duplicate of cache override
+            {"kind": "bogus", "path": str(tmp_path)},          # invalid kind
+            {"kind": "models_folder", "path": ""},            # missing path
+        ],
+    )
+    issues = cfg.validate()
+    joined = "\n".join(issues)
+    assert "unsloth models path" in joined and "does not exist" in joined
+    assert "lmstudio models path" in joined and "not a directory" in joined
+    assert "invalid kind" in joined
+    assert "missing path" in joined
+    assert "duplicate root path" in joined
+    assert "nested" in joined
+
+
+def test_sp11_validate_disabled_ids_and_clean_config(tmp_path):
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    d = tmp_path / "models"
+    d.mkdir()
+    cfg = Config(
+        cache_root_override=str(cache),
+        extra_roots=[{"kind": "models_folder", "path": str(d)}],
+    )
+    assert cfg.validate() == []
+    cfg.disabled_root_ids = ["ok", 5]  # type: ignore[list-item]
+    assert any("disabled root ids" in i for i in cfg.validate())
+    cfg.disabled_root_ids = []
+    cfg.extra_roots = ["bad"]  # type: ignore[list-item]
+    assert any("extra roots" in i for i in cfg.validate())
+
+
+def test_sp11_export_import_round_trips_extra_roots(tmp_path):
+    cfg = Config(
+        unsloth_models_path=str(tmp_path / "unsloth"),
+        lmstudio_models_path=str(tmp_path / "lm"),
+        extra_roots=[{"kind": "hf_cache_external", "path": str(tmp_path / "ext"), "label": "Ext"}],
+        auto_roots=False,
+        disabled_root_ids=["models_folder:deadbeef00"],
+    )
+    out = tmp_path / "exported.json"
+    cfg.export_json(out)
+    target = Config()
+    warnings = target.import_json(out)
+    assert target.extra_roots == cfg.extra_roots
+    assert target.unsloth_models_path == cfg.unsloth_models_path
+    assert target.lmstudio_models_path == cfg.lmstudio_models_path
+    assert target.auto_roots is False
+    assert target.disabled_root_ids == cfg.disabled_root_ids
+    assert warnings  # validate() reports the missing directories

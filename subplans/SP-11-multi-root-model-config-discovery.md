@@ -6,7 +6,7 @@
 | **Milestones** | M10 |
 | **Depends on** | SP-04 (scan contracts), SP-10 (v0.1 baseline) |
 | **Blocks** | SP-12, SP-13, SP-14, SP-15 |
-| **Status** | 📋 Planned |
+| **Status** | ✅ Done (2026-12-17) — see tracking.md LOG |
 
 ## Goal
 Give the app a first-class vocabulary for **several independent cache trees** and discover the ones that exist on the machine deterministically and safely (headless, stdlib only): the primary Hugging Face cache, Unsloth Studio / Unsloth Desktop model storage, LM Studio model storage, user-added external HF-style caches and arbitrary model-storage folders. No folder scanning yet (SP-12), no UI (SP-13/14).

@@ -62,6 +62,36 @@ def test_hf_hub_version():
     assert major >= 1, huggingface_hub.__version__
 
 
+def test_roots_models_config_import_no_qt_or_third_party():
+    """SP-11 acceptance: roots.py / models.py / config.py are stdlib-only."""
+    import ast
+
+    for name in ("models.py", "config.py", "roots.py"):
+        tree = ast.parse((SRC / name).read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    top = alias.name.split(".")[0]
+                    assert top in sys.stdlib_module_names, (name, alias.name)
+            elif isinstance(node, ast.ImportFrom):
+                if node.level:
+                    continue  # relative import inside hf_analyst
+                top = (node.module or "").split(".")[0]
+                assert top in sys.stdlib_module_names, (name, node.module)
+    code = (
+        "import sys; import hf_analyst.roots, hf_analyst.models, hf_analyst.config; "
+        "bad = [m for m in ('PySide6', 'huggingface_hub') if m in sys.modules]; "
+        "assert not bad, bad; print('ok')"
+    )
+    out = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True, text=True,
+        env={**os.environ, "PYTHONPATH": str(PROJECT_ROOT / "src")},
+    )
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.strip() == "ok"
+
+
 # --------------------------------------------------------------------------- #
 # fixture topology
 # --------------------------------------------------------------------------- #
