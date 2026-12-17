@@ -6,7 +6,7 @@
 | **Milestones** | M4 |
 | **Depends on** | SP-04 |
 | **Blocks** | SP-06 … SP-10 |
-| **Status** | ☐ Not started |
+| **Status** | ✅ Done (2026-12-17) — see tracking.md LOG |
 
 ## Goal
 The data side of the main view: a `QAbstractItemModel` over `CacheScan` with the 3-level hierarchy and tri-state checkboxes, a filter/sort proxy, and item delegates that paint state badges, hop icons and hot/cold pills.
