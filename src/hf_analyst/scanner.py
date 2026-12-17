@@ -29,28 +29,38 @@ Rules of this module (subplans/00-index.md):
 """
 from __future__ import annotations
 
+import json
+import logging
 import os
 import re
 import stat as _stat_mod
+import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING
+
+try:  # POSIX flock — lock-activeness probe (ADL-19); absent on non-Unix.
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - non-POSIX platform
+    _fcntl = None
 
 # The record types' canonical home is models.py (SP-01 shared contract); this
 # module owns the *functions* that produce them and re-exports the ones its
 # public API returns.
+from .config import Config
 from .models import (
     BlobRef,
+    CacheScan,
+    CacheState,
     FileEntry,
     LinkStatus,
+    ModelEntry,
     MountInfo,
+    StorageTier,
     SymlinkChain,
     SymlinkHop,
 )
-
-if TYPE_CHECKING:  # pragma: no cover - typing only, no runtime dependency
-    from .config import Config
-    from .models import ModelEntry
 
 __all__ = [
     # types (canonical home: models.py)
@@ -60,6 +70,10 @@ __all__ = [
     "LinkStatus",
     "SymlinkChain",
     "SymlinkHop",
+    "CacheState",
+    "StorageTier",
+    "ModelEntry",
+    "CacheScan",
     # SP-02 — discovery & mounts
     "MountTable",
     "CacheRootInfo",
@@ -77,7 +91,20 @@ __all__ = [
     "build_blob_index",
     "blob_refcount_for",
     "shared_blobs_of",
+    # SP-04 — state, quants, sizes & the full scan
+    "GGUF_QUANT_RE",
+    "WEIGHT_EXTENSIONS",
+    "LOCK_FRESH_S",
+    "LOCK_STALE_S",
+    "classify_state",
+    "detect_quants",
+    "compute_sizes",
+    "scan_model",
+    "scan_cache",
+    "format_bytes",
 ]
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_PROC_MOUNTS = "/proc/mounts"
 _MODEL_PREFIX = "models--"
@@ -88,6 +115,11 @@ MAX_HOPS = 40
 _SIDE_CAR_SUFFIXES = (".refs", ".lock")   # bookkeeping files — never blobs (req. 7)
 _INCOMPLETE_SUFFIX = ".incomplete"        # blob-but-invalid; flagged, size-excluded later
 _SHARED_BLOB_MARKER = ".huggingface-shared-blobs"
+# SP-04 constants ----------------------------------------------------------------
+LOCK_FRESH_S = 60.0                       # a lock touched within this window counts as active (ADL-19)
+LOCK_STALE_S = 24 * 3600                  # mtime older than this ⇒ ``stale_locks`` (informational, req. 3)
+_CONFIG_JSON_MAX_BYTES = 256 * 1024       # req. 6: never parse a bigger config.json
+_PROBLEM_LIMIT = 5                        # req. 2: ≤5 problems per model, rest collapsed
 
 
 def _exists(path: Path) -> bool:
@@ -842,4 +874,788 @@ def shared_blobs_of(model_entry: "ModelEntry", index: dict[Path, BlobRef]) -> li
     ]
 
 
-# --- SP-04: state classifier, quant parser & size accounting — next subplan ---
+# --------------------------------------------------------------------------- #
+# State classifier (SP-04 req. 1–3)
+# --------------------------------------------------------------------------- #
+def _collapse_problems(problems: list[str]) -> list[str]:
+    """Req. 2: at most :data:`_PROBLEM_LIMIT` entries; the rest become one line."""
+    if len(problems) <= _PROBLEM_LIMIT:
+        return list(problems)
+    return [*problems[: _PROBLEM_LIMIT - 1], f"\u2026 and {len(problems) - (_PROBLEM_LIMIT - 1)} more"]
+
+
+def _chain_labels(chains, files) -> list[tuple[str | None, SymlinkChain]]:
+    """Normalise the ``chains`` argument to ``(label, chain)`` pairs.
+
+    Accepts a mapping (rel_path → chain — the :class:`ModelEntry` shape), a
+    plain sequence of chains, or ``None`` (then each file's own ``.chain`` is
+    used with its ``rel_path`` as label).  Sequence entries get ``None`` labels;
+    problem strings fall back to the chain start's basename.
+    """
+    out: list[tuple[str | None, SymlinkChain]] = []
+    if chains is None:
+        for f in files or ():
+            if f.chain is not None:
+                out.append((f.rel_path, f.chain))
+    elif isinstance(chains, Mapping):
+        out.extend((str(k), c) for k, c in chains.items())
+    else:
+        for c in chains:
+            if c is not None:
+                out.append((None, c))
+    return out
+
+
+def _chain_label(label: str | None, chain: SymlinkChain) -> str:
+    """Best human identifier for a chain in a problem string."""
+    if label:
+        return label
+    start = chain.start
+    if start is not None:
+        return Path(start).name
+    return "<unknown>"
+
+
+def _read_ref_map(model_dir: Path) -> dict[str, str]:
+    """``refs/<name>`` → commit hash (text stripped); missing/unreadable → {}."""
+    refs: dict[str, str] = {}
+    try:
+        entries = sorted(os.scandir(model_dir / "refs"), key=lambda e: e.name)
+    except OSError:
+        return refs
+    for entry in entries:
+        if not entry.is_file():
+            continue
+        try:
+            refs[entry.name] = Path(entry.path).read_text(encoding="utf-8", errors="replace").strip()
+        except (OSError, ValueError):
+            refs[entry.name] = ""
+    return refs
+
+
+def _snapshot_is_usable(snapshots_root: Path, commit: str) -> bool:
+    """Req. 4's "missing/empty": the commit dir must exist AND hold ≥1 entry."""
+    if not commit:
+        return False
+    try:
+        with os.scandir(snapshots_root / commit) as scanner:
+            return next(scanner, None) is not None  # one entry suffices; no materialisation
+    except OSError:
+        return False
+
+
+def _lock_is_active(lock: Path, now: float | None = None) -> bool:
+    """ADL-19: does this lock file indicate a *live* download?
+
+    Active when either signal fires:
+
+    * the file is **held** by another process (a non-blocking ``LOCK_EX`` flock
+      probe fails — briefly taking and releasing the lock on an unheld file is
+      harmless), or
+    * its mtime is newer than :data:`LOCK_FRESH_S` seconds (a download just
+      touched it, e.g. cross-process flock not observable from here).
+
+    huggingface_hub 1.x/xet leaves ``<sha>.lock`` files behind **permanently**
+    after completed downloads — the live cache proved it (27 lock files, none
+    held, 1.9–106 h old).  Literal "presence alone ⇒ PARTIAL" would paint every
+    healthy cache amber forever and contradicts SP-04's own acceptance (live:
+    all 4 models COMPLETE), hence this refinement.
+
+    A lock that cannot be stat'ed or probed is *not* active (it may have just
+    vanished; better a debug log than a false alarm).
+    """
+    try:
+        st = os.stat(lock)
+    except OSError:
+        logger.debug("lock %s: stat failed — treated as inactive", lock)
+        return False
+    if now is None:
+        now = time.time()
+    if (now - st.st_mtime) < LOCK_FRESH_S:
+        return True
+    if _fcntl is None:
+        return False
+    try:
+        fd = os.open(lock, os.O_RDONLY)
+    except OSError:
+        logger.debug("lock %s: open failed — treated as inactive", lock)
+        return False
+    try:
+        try:
+            _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+        except OSError:
+            return True  # held by somebody else → an active download/write
+        return False
+    finally:
+        os.close(fd)
+
+
+def _find_incomplete_files(
+    model_dir: Path,
+    blobs_index: Mapping[Path, BlobRef] | None = None,
+    locks: Sequence[Path] = (),
+) -> list[str]:
+    """Every ``*.incomplete`` attributable to this model, sorted + deduped (req. 6).
+
+    Three sources are unioned:
+
+    1. a recursive walk of the model's own ``blobs/`` directory;
+    2. blob-index records flagged :attr:`BlobRef.is_incomplete` whose referrers
+       name this model (defensive — ADL-17 says incompletes carry no referrer);
+    3. lock files ``<sha>.lock``: a same-stem ``<sha>.incomplete`` in the index
+       ties that partial download to this model even before any blob file exists.
+
+    Display strings are model-dir-relative when possible ("blobs/<sha>.incomplete").
+    """
+    found: set[str] = set()
+    blobs_dir = model_dir / "blobs"
+
+    def display(p: Path) -> str:
+        try:
+            return str(p.relative_to(model_dir))
+        except ValueError:
+            return str(p)
+
+    stack: list[Path] = [blobs_dir]
+    while stack:
+        current = stack.pop()
+        try:
+            entries = sorted(os.scandir(current), key=lambda e: e.name)
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.is_dir(follow_symlinks=False):
+                stack.append(Path(entry.path))
+            elif entry.name.endswith(_INCOMPLETE_SUFFIX):
+                found.add(display(Path(entry.path)))
+
+    index = blobs_index or {}
+    prefix = f"{model_dir.name}/blobs/"
+    for real, ref in index.items():
+        if ref.is_incomplete and any(r.startswith(prefix) for r in ref.referrers):
+            found.add(display(Path(real)))
+
+    for lock in locks:
+        name = Path(lock).name
+        if not name.endswith(".lock"):
+            continue
+        stem = f"{name[: -len('.lock')]}{_INCOMPLETE_SUFFIX}"
+        for real in index:
+            if real.name == stem:
+                found.add(display(Path(real)))
+    return sorted(found)
+
+
+def classify_state(
+    model_dir: os.PathLike[str] | str,
+    files=None,
+    chains=None,
+    blobs=None,
+    locks=(),
+) -> tuple[CacheState, list[str]]:
+    """Classify one ``models--*`` directory (req. 1; precedence first-match-wins).
+
+    Returns ``(state, problems)`` with problems already collapsed to at most
+    :data:`_PROBLEM_LIMIT` entries (req. 2), ready for :attr:`ModelEntry.problems`.
+
+    Precedence table (each row's problem prefix in the string):
+
+    #. directory unreadable → ``ABORTED`` "unreadable model directory"
+    #. any chain LOOP/DENIED → ``ABORTED`` "symlink loop:" / "permission denied:"
+    #. any chain BROKEN → ``ABORTED`` "broken symlink:"
+    #. ``refs/*`` present but the referenced snapshot missing/empty → ``ABORTED``
+       "ref points to missing snapshot:"  (fires when *any* ref is unusable —
+       literal reading of the table; multi-branch caches with pruned refs get
+       flagged for human review)
+    #. no snapshots, no refs and no blob entries → ``UNKNOWN`` "not a Hugging
+       Face model directory"  (also when only an empty ``snapshots/`` shell exists —
+       the req.-1 note folds into this rule)
+    #. any ``*.incomplete`` (model blobs / attributed hub blobs / lock-stem match)
+       → ``PARTIAL`` "incomplete download:"
+    #. any **active** lock (ADL-19: held via flock or touched <60 s ago) →
+       ``PARTIAL`` "download lock present:" — idle leftovers do *not* fire
+    #. no commit snapshots and no refs (but blobs exist) → ``ABORTED``
+       "empty snapshots directory"
+    #. at least one snapshot but zero weight files among them → ``ABORTED``
+       "no weight files found"  (weights per :data:`WEIGHT_EXTENSIONS`)
+    #. otherwise → ``COMPLETE`` with no problems.
+
+    ``files`` are the traced :class:`FileEntry` list, ``chains`` a mapping or
+    sequence of :class:`SymlinkChain` (or ``None`` → derived from ``files``),
+    ``blobs`` the :func:`build_blob_index` map and ``locks`` all lock paths found
+    for this model.  Never raises on IO errors.
+    """
+    path = Path(model_dir)
+
+    # -- rule 1: the directory itself must be readable -----------------------
+    try:
+        with os.scandir(path):
+            pass
+    except OSError as exc:
+        logger.debug("classify_state(%s): unreadable (%s)", path, exc)
+        return CacheState.ABORTED, [f"unreadable model directory ({exc})"]
+
+    # -- rules 2 & 3: chain health outranks everything structural ------------
+    items = _chain_labels(chains, files)
+    loops, denied, broken = [], [], []
+    for label, ch in items:
+        shown = _chain_label(label, ch)
+        if ch.status is LinkStatus.LOOP:
+            loops.append(f"symlink loop: {shown}")
+        elif ch.status is LinkStatus.DENIED:
+            denied.append(f"permission denied: {shown}")
+        elif ch.status is LinkStatus.BROKEN:
+            broken.append(f"broken symlink: {shown}")
+    if loops or denied:
+        return CacheState.ABORTED, _collapse_problems(sorted(loops) + sorted(denied))
+    if broken:
+        return CacheState.ABORTED, _collapse_problems(sorted(broken))
+
+    # -- structural facts ------------------------------------------------------
+    snapshots_root = path / "snapshots"
+    commit_dirs = _snapshot_commit_dirs(snapshots_root)
+    ref_map = _read_ref_map(path)
+    try:
+        with os.scandir(path / "blobs") as scanner:
+            has_blob_entries = next(scanner, None) is not None
+    except OSError:
+        has_blob_entries = False
+
+    # -- rule 4: refs pointing at missing/empty snapshots ----------------------
+    if ref_map:
+        missing = [
+            f"ref points to missing snapshot: {name}={commit[:12]}"
+            for name, commit in sorted(ref_map.items())
+            if not _snapshot_is_usable(snapshots_root, commit)
+        ]
+        if missing:
+            return CacheState.ABORTED, _collapse_problems(missing)
+
+    # -- rule 5 (+ its note): nothing HF-shaped here ---------------------------
+    if not commit_dirs and not ref_map and not has_blob_entries:
+        return CacheState.UNKNOWN, ["not a Hugging Face model directory"]
+
+    lock_paths = [
+        Path(x) for x in locks
+        if str(x).endswith(".lock")  # rule table says (*.lock)
+    ]
+
+    # -- rule 6: incomplete downloads -------------------------------------------
+    incompletes = _find_incomplete_files(path, blobs or {}, lock_paths)
+    if incompletes:
+        return CacheState.PARTIAL, _collapse_problems(
+            [f"incomplete download: {p}" for p in incompletes]
+        )
+
+    # -- rule 7: ACTIVE download locks only (ADL-19) -----------------------------
+    now = time.time()
+    active_locks = sorted(p.name for p in lock_paths if _lock_is_active(p, now))
+    if active_locks:
+        return CacheState.PARTIAL, _collapse_problems(
+            [f"download lock present: {name}" for name in active_locks]
+        )
+
+    # -- rule 8: blobs but nothing materialised -----------------------------------
+    if not commit_dirs and not ref_map:
+        return CacheState.ABORTED, ["empty snapshots directory"]
+
+    # -- rule 9: no weights among the resolved files ------------------------------
+    if commit_dirs and files is not None:
+        has_weight = any(
+            getattr(f, "is_weight", False) or _is_weight_name(getattr(f, "rel_path", ""))
+            for f in files
+        )
+        if not has_weight:
+            return CacheState.ABORTED, ["no weight files found"]
+
+    # -- rule 10 -------------------------------------------------------------------
+    return CacheState.COMPLETE, []
+
+
+# --------------------------------------------------------------------------- #
+# Quantization detection (SP-04 req. 4–8)
+# --------------------------------------------------------------------------- #
+# The requirement's table order below is the *canonical* output order for
+# GGUF labels (req. 7 "canonical order"); regex matching sorts by length.
+_GGUF_QUANT_TOKENS: tuple[str, ...] = (
+    "IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ2_M",
+    "IQ3_XXS", "IQ3_XS", "IQ3_S", "IQ3_M", "IQ4_NL", "IQ4_XS",
+    "Q2_K_S", "Q2_K", "Q3_K_S", "Q3_K_M", "Q3_K_L",
+    "Q4_0", "Q4_1", "Q4_K_S", "Q4_K_M", "Q5_0", "Q5_1", "Q5_K_S", "Q5_K_M",
+    "Q6_K", "Q8_0", "Q8_K", "MXFP4", "TQ1_0", "TQ2_0", "F32", "F16", "BF16", "FP8",
+)
+_CANONICAL_QUANT = {token.upper(): token for token in _GGUF_QUANT_TOKENS}
+
+#: Req. 4 — ordered alternation, **longest first** (``IQ2_XXS`` before ``IQ2_XS``…)
+#: so the longest token wins at any position; case-insensitive on the file's
+#: basename without extension.  The boundaries ``(?<![A-Za-z0-9])`` / ``(?![A-Za-z0-9])``
+#: stop partial-word hits (``BF16X``, ``Qwen4``) but deliberately allow ``_XL``/
+#: ``-UD-`` style decorations around the token: in ``…-UD-Q8_K_XL.gguf`` the
+#: canonical label is **Q8_K** (the matched token; suffix text after it is
+#: tolerated and dropped — req. 4's documented choice).  Files with several
+#: tokens report their leftmost match.
+GGUF_QUANT_RE = re.compile(
+    r"(?<![A-Za-z0-9])("
+    + "|".join(sorted(_GGUF_QUANT_TOKENS, key=lambda t: (-len(t), t)))
+    + r")(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+
+#: Req. 8 — extensions whose files count as model weights.
+WEIGHT_EXTENSIONS: tuple[str, ...] = (
+    ".safetensors", ".bin", ".gguf", ".pt", ".pth", ".onnx", ".h5", ".msgpack", ".ot",
+)
+
+_QUANT_METHOD_LABELS = {
+    "awq": "AWQ",
+    "gptq": "GPTQ",
+    "bitsandbytes": "BNB",
+    "fp8": "FP8",
+    "compressed-tensors": "COMPRESSED",
+    "mxfp4": "MXFP4",
+    "exl2": "EXL2",
+    "hqq": "HQQ",
+}
+_DTYPE_LABELS = {"float16": "FP16", "bfloat16": "BF16", "float32": "FP32"}
+
+
+def _is_weight_name(name: str) -> bool:
+    """Req. 8 — extension test, case-insensitive, on the basename."""
+    return Path(str(name)).suffix.lower() in WEIGHT_EXTENSIONS
+
+
+def _transformers_label(data) -> str | None:
+    """Req. 6 — one deterministic label from a parsed ``config.json`` dict.
+
+    ``quantization_config.quant_method`` wins (with ``-4bit``/``-8bit`` appended
+    when ``bits``/``load_in_4bit``/``load_in_8bit`` say so); otherwise the first
+    recognised entry among ``torch_dtype`` / ``dtype``.  Unrecognised input →
+    ``None`` (tolerated, never an error).
+    """
+    if not isinstance(data, dict):
+        return None
+    qc = data.get("quantization_config")
+    if isinstance(qc, Mapping):
+        method = str(qc.get("quant_method", "")).strip().lower()
+        label = _QUANT_METHOD_LABELS.get(method)
+        if label is not None:
+            bits = qc.get("bits")
+            if bits == 4 or qc.get("load_in_4bit"):
+                label += "-4bit"
+            elif bits == 8 or qc.get("load_in_8bit"):
+                label += "-8bit"
+            return label
+    for key in ("torch_dtype", "dtype"):
+        value = data.get(key)
+        if isinstance(value, str):
+            mapped = _DTYPE_LABELS.get(value.strip().lower())
+            if mapped is not None:
+                return mapped
+    return None
+
+
+def _config_json_label(commit_dir: Path) -> str | None:
+    """Parse one ``snapshots/<commit>/config.json`` (req. 6 limits); never raises."""
+    cfg = commit_dir / "config.json"
+    try:
+        st = cfg.stat()
+        if not os.path.isfile(cfg) or st.st_size > _CONFIG_JSON_MAX_BYTES:
+            logger.debug("config.json skipped (>256 KiB or not a file): %s", cfg)
+            return None
+        data = json.loads(cfg.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        logger.debug("config.json unreadable/unparseable — tolerated: %s", cfg)
+        return None
+    return _transformers_label(data)
+
+
+def _annotate_quant_fields(files) -> list[FileEntry]:
+    """Return fresh :class:`FileEntry` copies with ``is_weight``/``quant`` filled.
+
+    ADL-20: ``FileEntry`` is **frozen** (SP-01 contract), so “filling in” the
+    per-file fields means replacing each entry with an annotated copy —
+    :func:`scan_model` stores the returned list as ``ModelEntry.files``, which
+    is where SP-05 reads quants from.  The public :func:`detect_quants` stays a
+    side-effect-free ``(labels, primary)`` computation.
+    """
+    out: list[FileEntry] = []
+    for f in files or ():
+        name = f.rel_path or (f.snapshot_path.name if f.snapshot_path is not None else "")
+        is_weight = _is_weight_name(name)
+        quant = None
+        if is_weight:
+            match = GGUF_QUANT_RE.search(Path(str(name)).stem)
+            if match is not None:
+                quant = _CANONICAL_QUANT[match.group(1).upper()]
+        out.append(replace(f, is_weight=is_weight, quant=quant))
+    return out
+
+
+def detect_quants(files, model_dir) -> tuple[list[str], str]:
+    """Model-level quantization labels + primary label (req. 5–7), side-effect free.
+
+    Deterministic assembly:
+
+    * every weight file is annotated from its extension (:data:`WEIGHT_EXTENSIONS`)
+      and, when its stem matches :data:`GGUF_QUANT_RE`, gets the **canonical**
+      token — including ``mmproj-*`` files (recorded per-file, req. 5);
+    * model-level GGUF labels exclude mmproj tokens whenever at least one
+      non-mmproj weight file exists; an mmproj-only model keeps its own label;
+    * the transformers side comes from each commit's ``config.json`` (≤256 KiB,
+      parse errors tolerated); the first recognised label across alphabetically
+      sorted commits wins, appended after the GGUF labels and deduped;
+    * weights exist but nothing was recognised → ``(["unknown"], "unknown")``
+      (req. 6 — not an error); no weights at all → ``([], "unknown")`` (req. 7);
+    * ``primary_quant`` = the quant of the largest weight file (ties broken
+      alphabetically by label).
+
+    To also store the annotated per-file entries, call
+    :func:`_annotate_quant_fields` first and pass its result here (that is what
+    :func:`scan_model` does); passing raw files works too — annotation happens
+    internally and only the tuple is returned.
+    """
+    path = Path(model_dir)
+    files = _annotate_quant_fields(files)  # idempotent when already annotated
+
+    weight_files = [f for f in files if f.is_weight]
+    if not weight_files:
+        return [], "unknown"  # req. 7 — last sentence
+
+    def is_mmproj(f: FileEntry) -> bool:
+        base = Path(str(f.rel_path)).name.lower()
+        return base.startswith("mmproj")
+
+    others = [f for f in weight_files if not is_mmproj(f)]
+    labelled = others if others else weight_files  # req. 5 exclusion
+
+    order = {token: i for i, token in enumerate(_GGUF_QUANT_TOKENS)}
+    labels: list[str] = []
+    seen: set[str] = set()
+    for f in labelled:
+        if f.quant and f.quant not in seen:
+            seen.add(f.quant)
+            labels.append(f.quant)
+    labels.sort(key=lambda q: order.get(q, len(order)))  # canonical GGUF order
+
+    t_label: str | None = None
+    for commit_dir in _snapshot_commit_dirs(path / "snapshots"):  # sorted commits
+        t_label = _config_json_label(commit_dir)
+        if t_label is not None:
+            break
+    if t_label is not None and t_label not in seen:
+        labels.append(t_label)  # transformers label goes last (req. 7)
+
+    if not labels:
+        return ["unknown"], "unknown"  # req. 6 — weights but no recognised config/tokens
+
+    candidates = [(f.size, f.quant) for f in weight_files if f.quant]
+    if candidates:
+        primary = min(candidates, key=lambda pair: (-pair[0], pair[1]))[1]
+    else:
+        primary = t_label or labels[0]
+    return labels, primary
+
+
+# --------------------------------------------------------------------------- #
+# Sizes (SP-04 req. 9–12)
+# --------------------------------------------------------------------------- #
+_OK_STATUSES = frozenset({LinkStatus.REAL, LinkStatus.SYMLINK, LinkStatus.CASCADED})
+
+
+def compute_sizes(
+    files,
+    blob_index: Mapping[Path, BlobRef] | None,
+) -> tuple[int, int, int]:
+    """ ``(size_logical, size_shared, size_exclusive)`` for one model (req. 9).
+
+    Each **distinct** real blob reachable through a snapshot entry counts once
+    (deduped by final-target path — several commits or shards may share it).
+    A blob whose :class:`~hf_analyst.models.BlobRef` says ``refcount > 1`` adds
+    its bytes to ``size_shared``; BROKEN/LOOP/DENIED chains contribute 0.
+    Sizes come from the blob index when known, else from ``FileEntry.size``
+    (already stat'ed by :func:`resolve_snapshot_entries`) — no extra I/O.
+    """
+    index = blob_index or {}
+    seen: set[str] = set()
+    logical = 0
+    shared = 0
+    for f in files or ():
+        chain = f.chain
+        if chain is None or chain.status not in _OK_STATUSES or not chain.final_exists:
+            continue
+        target = chain.final_target
+        if target is None:
+            continue
+        key = str(target)
+        if key in seen:
+            continue
+        seen.add(key)
+        ref = index.get(target)
+        size = ref.size if ref is not None else f.size
+        logical += size
+        if ref is not None and ref.refcount > 1:
+            shared += size
+    return logical, shared, logical - shared
+
+
+def format_bytes(n: int | float) -> str:
+    """Req. 12 — binary-unit humanisation: ``0 B`` for zero, whole bytes below
+    1 KiB, one decimal from 1 KiB up through TiB (values ≥1024 TiB stay in TiB).
+    """
+    if n == 0:
+        return "0 B"
+    units = ("B", "KiB", "MiB", "GiB", "TiB")
+    idx = 0
+    value = float(n)
+    while abs(value) >= 1024.0 and idx < len(units) - 1:
+        value /= 1024.0
+        idx += 1
+    if units[idx] == "B":
+        return f"{int(value)} B"
+    return f"{value:.1f} {units[idx]}"
+
+
+# --------------------------------------------------------------------------- #
+# scan_cache (SP-04 req. 13, 15)
+# --------------------------------------------------------------------------- #
+def _collect_locks(model_dir: Path) -> list[Path]:
+    """All ``*.lock`` files attributable to one model, sorted + deduped.
+
+    Sources (req. 1's ``locks`` definition): ``<cache_root>/.locks/<dirname>/*.lock``
+    — the cache root being the model dir's parent for the standard layout — and
+    ``<model_dir>/*.lock`` itself.  Studio bookkeeping files live in the same
+    directory but only ``*.lock`` names are collected (rule-7 table).
+    """
+    found: dict[str, Path] = {}
+    try:
+        outside = sorted((model_dir.parent / ".locks" / model_dir.name).glob("*.lock"))
+    except OSError:  # pragma: no cover - glob is lazy; guard anyway
+        outside = []
+    for lock in outside:
+        found[str(lock)] = lock
+    try:
+        inside = sorted(model_dir.glob("*.lock"))
+    except OSError:
+        inside = []
+    for lock in inside:
+        found.setdefault(str(lock), lock)
+    return [found[k] for k in sorted(found)]
+
+
+def scan_model(
+    model_dir: os.PathLike[str] | str,
+    mounts: MountTable | None = None,
+    blob_index: Mapping[Path, BlobRef] | None = None,
+    config: Config | None = None,
+) -> ModelEntry:
+    """Fill one :class:`~hf_analyst.models.ModelEntry` for a ``models--*`` dir.
+
+    Composes the SP-02…SP-04 pieces: resolved paths + external-symlink detection,
+    mount & read-only facts, snapshot/refs inventory, traced files, quant labels
+    (req. 5–8), sizes (req. 9), incomplete/lock bookkeeping incl. ``stale_locks``
+    (req. 3 — informational only), state classification and storage tier via
+    ``config.tier_for(real_path)`` (a missing config means "no hot/cold set"
+    → fresh :class:`Config`, so tiers come out ``OTHER``).  ``mounts``/``blob_index``
+    default to a freshly read table / an empty index; :func:`scan_cache` passes
+    both once for the whole cache.  Logs one INFO line per model and DEBUG per
+    file (req. 15).  IO-error-safe like everything in this module.
+    """
+    path = _abs_path(model_dir)
+    try:
+        org, name = ModelEntry.from_dirname(path.name)
+        entry = ModelEntry(org=org, name=name)
+    except ValueError:
+        entry = ModelEntry()
+        entry.repo_id = path.name  # post_init already ran; safe to override
+    entry.path = path
+    entry.real_path = _resolve_lenient(path)
+    try:
+        entry.external_symlink = path.is_symlink() and not _is_within(
+            entry.real_path, path.parent
+        )
+    except OSError:  # pragma: no cover - is_symlink swallows errors itself
+        entry.external_symlink = False
+
+    table = mounts if mounts is not None else read_mounts()
+    entry.mount = table.for_path(entry.real_path)
+    entry.read_only = table.is_read_only(entry.real_path)
+
+    # -- inventory -----------------------------------------------------------
+    entry.snapshots = [d.name for d in _snapshot_commit_dirs(path / "snapshots")]
+    entry.refs = _read_ref_map(path)
+    # ADL-20: FileEntry is frozen → the annotated *copies* become ModelEntry.files.
+    files = _annotate_quant_fields(resolve_snapshot_entries(path))
+    entry.files = files
+    entry.chains = {f.rel_path: f.chain for f in files if f.chain is not None}
+
+    # -- quants ------------------------------------------------------------------
+    entry.quantizations, entry.primary_quant = detect_quants(files, path)
+
+    # -- sizes & blob-derived facts ----------------------------------------------
+    index: Mapping[Path, BlobRef] = blob_index if blob_index is not None else {}
+    logical, shared_bytes, _exclusive = compute_sizes(files, index)
+    entry.size_logical = logical
+    entry.size_shared = shared_bytes  # size_exclusive is the derived property (ADL-12)
+
+    locks = _collect_locks(path)
+    entry.lock_files = [str(p) for p in locks]
+    now = time.time()
+    # req. 3 — stale = mtime older than 24 h; purely informational (ADL-19).
+    entry.stale_locks = [
+        str(p)
+        for p in locks
+        if (_safe_mtime(p) is not None and (now - _safe_mtime(p)) > LOCK_STALE_S)
+    ]
+    entry.incomplete_files = _find_incomplete_files(path, index, locks)
+
+    # -- state -------------------------------------------------------------------
+    entry.state, entry.problems = classify_state(
+        path, files=files, chains=None, blobs=index, locks=locks
+    )
+
+    cfg = config if config is not None else Config()
+    try:
+        entry.storage_tier = cfg.tier_for(entry.real_path)
+    except Exception:  # pragma: no cover - tier_for never raises on sane input
+        entry.storage_tier = StorageTier.UNKNOWN
+
+    try:
+        entry.shared_blobs = [p.name for p in shared_blobs_of(entry, dict(index))]
+    except (ValueError, OSError):  # pragma: no cover - dirname misuse guard
+        entry.shared_blobs = []
+
+    # -- logging (req. 15) ----------------------------------------------------------
+    histogram: dict[str, int] = {}
+    for f in files:
+        key = f.chain.status.value if f.chain is not None else "none"
+        histogram[key] = histogram.get(key, 0) + 1
+        logger.debug(
+            "%s/%s: %s size=%d quant=%s weight=%s",
+            entry.repo_id or path.name, f.rel_path,
+            f.chain.label if f.chain is not None else "?", f.size, f.quant, f.is_weight,
+        )
+    logger.info(
+        "model %s: state=%s logical=%s (%d B) shared=%s quants=%s primary=%s hops=%s",
+        entry.repo_id or path.name, entry.state.value,
+        format_bytes(logical), logical, format_bytes(shared_bytes),
+        ",".join(entry.quantizations) or "-", entry.primary_quant, histogram,
+    )
+    return entry
+
+
+def _safe_mtime(path: Path) -> float | None:
+    try:
+        return os.stat(path).st_mtime
+    except OSError:
+        return None
+
+
+def scan_cache(
+    cache_root: os.PathLike[str] | str | None = None,
+    config: Config | None = None,
+    mounts: MountTable | None = None,
+) -> CacheScan:
+    """One full, **never-raising** scan of a Hugging Face cache root (req. 13).
+
+    ``cache_root=None`` discovers the root via :func:`discover_cache_root`
+    (``source`` records the winning rule); an explicit argument is used as-is
+    (``source="argument"``).  Pipeline: probe the root once, build the blob
+    index once, then :func:`scan_model` per ``models--*`` dir — one failing model
+    degrades to a stub entry + warning instead of losing the whole scan.  On any
+    *unexpected* exception an empty :class:`~hf_analyst.models.CacheScan` with a
+    traceback summary in ``warnings`` is returned (full traceback goes to the
+    log).  Models are sorted by ``repo_id.lower()``; ``total_unique_bytes``
+    counts every distinct real blob once (index sizes), ``total_logical_bytes``
+    sums per-model logical sizes (shared blobs counted per model — deliberately
+    larger).
+    """
+    t0 = time.perf_counter()
+    started = datetime.now(timezone.utc)
+
+    def finish(scan: CacheScan) -> CacheScan:
+        scan.scanned_at = started
+        scan.duration_s = time.perf_counter() - t0
+        return scan
+
+    try:
+        scan = CacheScan()
+        if cache_root is None:
+            root, rule = discover_cache_root(config)
+            scan.source = rule
+        else:
+            root = _abs_path(cache_root)
+            scan.source = "argument"
+        scan.cache_root = root
+
+        table = mounts if mounts is not None else read_mounts()
+        scan.warnings.extend(table.warnings)
+
+        info = probe_cache_root(root, table)
+        scan.real_root = info.real_path
+        scan.mount = info.mount
+        scan.read_only = info.read_only
+        scan.warnings.extend(info.problems)
+        if not info.exists:
+            logger.info("cache root %s does not exist — empty scan", root)
+            return finish(scan)
+
+        index_problems: list[str] = []
+        index = build_blob_index(root, problems=index_problems)
+        scan.warnings.extend(index_problems)
+        scan.hub_blobs = sorted(
+            (b for b in index.values() if b.is_hub_blob), key=lambda b: str(b.path)
+        )
+        scan.total_unique_bytes = sum(b.size for b in index.values())  # req. 10
+
+        try:
+            model_dirs = sorted(root.glob(f"{_MODEL_PREFIX}*"), key=str)
+        except OSError as exc:  # pragma: no cover - glob swallows most errors
+            scan.warnings.append(f"cannot list model dirs under {root}: {exc}")
+            model_dirs = []
+
+        for model_dir in model_dirs:
+            name = model_dir.name
+            try:
+                is_dir = model_dir.is_dir()
+            except OSError:
+                is_dir = False
+            if not is_dir:
+                scan.warnings.append(f"skipping non-directory entry {name}")
+                continue
+            try:
+                scan.models.append(
+                    scan_model(model_dir, mounts=table, blob_index=index, config=config)
+                )
+            except Exception as exc:  # one bad model must not sink the scan
+                logger.exception("model scan failed for %s", name)
+                scan.warnings.append(
+                    f"model scan failed {name}: {type(exc).__name__}: {exc}"
+                )
+                try:
+                    org, nm = ModelEntry.from_dirname(name)
+                    stub = ModelEntry(org=org, name=nm)  # post_init derives repo_id
+                except ValueError:
+                    stub = ModelEntry()
+                    stub.repo_id = name
+                stub.path = model_dir
+                stub.real_path = _resolve_lenient(model_dir)
+                stub.state = CacheState.UNKNOWN
+                stub.problems = [f"scan failed: {type(exc).__name__}: {exc}"]
+                scan.models.append(stub)
+
+        scan.models.sort(key=lambda m: (m.repo_id or "").lower())  # req. 13
+        scan.total_logical_bytes = sum(m.size_logical for m in scan.models)  # req. 11
+        logger.info(
+            "scan of %s finished: %d models, unique=%s (%d B), logical=%s in %.3f s",
+            root, len(scan.models), format_bytes(scan.total_unique_bytes),
+            scan.total_unique_bytes, format_bytes(scan.total_logical_bytes),
+            time.perf_counter() - t0,
+        )
+        return finish(scan)
+    except Exception as exc:  # req. 13 — never raise; empty scan + traceback summary
+        logger.exception("unexpected error during cache scan")
+        return CacheScan(
+            scanned_at=started,
+            duration_s=time.perf_counter() - t0,
+            warnings=[f"scan aborted by unexpected error: {type(exc).__name__}: {exc}"],
+        )

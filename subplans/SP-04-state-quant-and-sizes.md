@@ -6,7 +6,7 @@
 | **Milestones** | M3 |
 | **Depends on** | SP-03 |
 | **Blocks** | SP-05 … SP-09 |
-| **Status** | ☐ Not started |
+| **Status** | ✅ Done (2026-12-17) — see tracking.md LOG |
 
 ## Goal
 Turn raw filesystem facts into the five things the UI shows: **state** (green/amber/red), **quantizations**, **sizes** (logical / shared / exclusive / unique), **problems list**, and the finished `scan_cache()` entry point that produces a complete `CacheScan`.

@@ -347,6 +347,10 @@ class ModelEntry:
     incomplete_files: list[str] = field(default_factory=list)
     lock_files: list[str] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)
+    # ADL-18 (SP-04): locks whose mtime is older than 24 h — informational only,
+    # never influences ``state``.  Appended last so positional construction of
+    # the earlier fields keeps working.
+    stale_locks: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         # Keep repo_id / org / name consistent however they were provided.
