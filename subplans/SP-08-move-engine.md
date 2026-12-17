@@ -6,7 +6,7 @@
 | **Milestones** | M6 |
 | **Depends on** | SP-07 (and SP-04 data) |
 | **Blocks** | SP-09, SP-10 |
-| **Status** | ☐ Not started |
+| **Status** | ✅ Done (2026-12-17) — see tracking.md LOG |
 
 ## Goal
 The most dangerous code in the project: move a model out of the HF cache to Hot/Cold/custom storage **without losing data and without leaving broken links**, in two styles (detach vs. transparent symlink tiering), with pre-flight checks, verification, atomic swap and rollback. Headless, fully unit-tested, wired to the toolbar actions.

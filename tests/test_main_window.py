@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import threading
+import os
 import time
 from pathlib import Path
 
@@ -22,6 +23,7 @@ from hf_analyst.scanner import format_bytes, scan_cache
 from hf_analyst.ui import main_window as mw_module
 from hf_analyst.ui.delegates import RED
 from hf_analyst.ui.main_window import MainWindow
+from tests.conftest import link_hops
 
 GiB = 2 ** 30
 
@@ -567,3 +569,170 @@ def test_states_label_click_opens_problems(make_window, qtbot, tmp_path, monkeyp
     monkeypatch.setattr(w, "show_problems", lambda: opened.append(1), raising=False)
     qtbot.mouseClick(w.lbl_states, Qt.MouseButton.LeftButton)
     assert opened == [1]
+
+
+# --------------------------------------------------------------------------- #
+# SP-08 — move wiring: _on_move → TaskRunner op → engine → rescan (reqs. 16/17)
+# The dialog *modality* itself is covered by the SP-06 suite; these tests drive
+# the confirmed request path end-to-end on synthetic caches and stub out the
+# follow-up scan where the transient status text is the assertion target.
+# --------------------------------------------------------------------------- #
+def _check_one(w, repo_id):
+    w.source_model.set_checked([repo_id])
+    checked = w.checked_models()
+    assert [m.repo_id for m in checked] == [repo_id]
+    return checked[0]
+
+
+def test_move_to_cold_end_to_end(make_window, shared_blob_cache, tmp_path):
+    app = QApplication.instance()
+    qwen_repo = "unsloth/Qwen4-35B-A3B-GGUF"
+    dest_root = tmp_path / "cold"
+    dest_root.mkdir()
+    cfg = Config()
+    cfg.cold_storage_path = str(dest_root)
+    w = make_window(config=cfg)
+    w.apply_scan(scan_cache(shared_blob_cache.root, cfg))
+
+    from hf_analyst.ui.dialogs import MoveRequest
+
+    entry = _check_one(w, qwen_repo)
+    rescans: list[int] = []
+    w.start_scan = lambda: rescans.append(1)   # hook's rescan (req. 16), stubbed for clarity
+
+    w._on_move(MoveRequest(models=[entry], dest_root=dest_root, style=MoveStyle.SYMLINK))
+    assert _pump(app, lambda: not w.runner.busy)
+
+    # the cache entry is now a symlink to the destination; nothing else moved
+    link = shared_blob_cache.root / "models--unsloth--Qwen4-35B-A3B-GGUF"
+    dest_model_dir = dest_root / "unsloth" / "Qwen4-35B-A3B-GGUF"
+    assert link.is_symlink()
+    assert os.readlink(link) == str(dest_model_dir)
+    assert (dest_model_dir / "blobs").is_dir()
+    for other in ("models--nokeepai--Qwen4-35B-A3B-Unbound-GGUF",
+                  "models--unsloth--bge-small-en-v1.5"):
+        assert not (shared_blob_cache.root / other).is_symlink()
+    # req. 16: rescan submitted after operationFinished; status line exact shape
+    assert rescans == [1]
+    assert w.statusBar().currentMessage().startswith("Moved 1 model, ")
+    # a *configured tier* destination is NOT remembered as custom (req. 17)
+    assert cfg.last_custom_move_dir is None
+
+
+def test_move_prune_custom_dir_remembered_and_persisted(make_window, classic_cache, tmp_path):
+    app = QApplication.instance()
+    from hf_analyst.ui.dialogs import MoveRequest
+
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    cfg = Config()   # no hot/cold configured → this destination counts as custom
+    w = make_window(config=cfg)
+    w.apply_scan(scan_cache(classic_cache.root))
+
+    entry = _check_one(w, "acme/tiny-bert")
+    rescans: list[int] = []
+    w.start_scan = lambda: rescans.append(1)
+
+    w._on_move(MoveRequest(models=[entry], dest_root=elsewhere,
+                           style=MoveStyle.PRUNE))
+    assert _pump(app, lambda: not w.runner.busy)
+
+    # PRUNE detached the model: source dir gone, destination self-contained
+    assert not (classic_cache.root / "models--acme--tiny-bert").exists()
+    dest = elsewhere / "acme" / "tiny-bert"
+    for e in sorted((dest / "snapshots").rglob("*")):
+        if e.is_symlink():
+            assert link_hops(e) == 1 and e.is_file()
+    # req. 17: custom destination remembered AND persisted to the config file
+    assert cfg.last_custom_move_dir == str(elsewhere)
+    data = json.loads((tmp_path / "config.json").read_text())
+    assert data.get("last_custom_move_dir") == str(elsewhere)
+    assert rescans == [1]
+
+
+def test_move_blocked_surfaces_reason_in_error_box(make_window, classic_cache,
+                                                    tmp_path, monkeypatch):
+    app = QApplication.instance()
+    import shutil as _shutil_mod
+    from types import SimpleNamespace
+
+    from hf_analyst.ui.dialogs import MoveRequest
+
+    cfg = Config()
+    w = make_window(config=cfg)
+    w.apply_scan(scan_cache(classic_cache.root))
+    entry = _check_one(w, "acme/tiny-gpt")
+
+    captured: list[str] = []
+    monkeypatch.setattr(w, "_show_error", captured.append)
+    # every destination filesystem reports zero free bytes → preflight refuses
+    monkeypatch.setattr(_shutil_mod, "disk_usage",
+                        lambda p: SimpleNamespace(total=1, used=0, free=0))
+
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    w._on_move(MoveRequest(models=[entry], dest_root=elsewhere,
+                           style=MoveStyle.PRUNE))
+    assert _pump(app, lambda: bool(captured) and not w.runner.busy)
+    # req. 16 — failure shows an error box carrying the MoveBlocked code+reason
+    assert "insufficient_space" in captured[0]
+    assert "MoveBlocked" in captured[0]
+    # nothing was created or touched
+    assert not (elsewhere / "acme").exists()
+    assert (classic_cache.root / "models--acme--tiny-gpt").is_dir()
+    assert w.act_rescan.isEnabled() and w.progress_bar.isHidden()
+
+
+def test_move_hot_unconfigured_opens_settings_first(make_window, classic_cache,
+                                                     tmp_path, monkeypatch):
+    cfg = Config()   # hot path unset → req. 16 demands Settings… before MoveDialog
+    w = make_window(config=cfg)
+    w.apply_scan(scan_cache(classic_cache.root))
+    w.source_model.check_all()
+
+    opened: list[str] = []
+
+    class FakeSettingsDialog:
+        effect = "reject"          # reject | configure | accept-nothing
+
+        def __init__(self, config, *, save_path=None, parent=None):
+            opened.append("settings")
+
+        def exec(self):
+            if self.effect == "configure":
+                cfg.hot_storage_path = str(tmp_path / "hot-now")   # user fills it in
+            return int(QDialog.DialogCode.Rejected if self.effect == "reject"
+                       else QDialog.DialogCode.Accepted)
+
+    class FakeMoveDialog:
+        def __init__(self, models, config, *, preset=None, parent=None):
+            opened.append(f"move:{preset}")
+
+        def exec(self):
+            return int(QDialog.DialogCode.Rejected)   # user cancels the picker
+
+        def build_request(self):  # pragma: no cover - never reached
+            raise AssertionError("unreachable")
+
+    monkeypatch.setattr(mw_module, "SettingsDialog", FakeSettingsDialog)
+    monkeypatch.setattr(mw_module, "MoveDialog", FakeMoveDialog)
+
+    # (a) user cancels Settings → nothing further happens
+    FakeSettingsDialog.effect = "reject"
+    w._open_move("hot")
+    assert opened == ["settings"] and cfg.hot_storage_path is None
+
+    # (b) user configures hot storage in the dialog → MoveDialog opens with preset
+    opened.clear()
+    FakeSettingsDialog.effect = "configure"
+    w._open_move("hot")
+    assert opened == ["settings", "move:hot"]
+    assert cfg.hot_storage_path == str(tmp_path / "hot-now")
+
+    # (c) Settings accepted but the path still empty → status hint, no MoveDialog
+    cfg.hot_storage_path = None
+    FakeSettingsDialog.effect = "accept-nothing"
+    opened.clear()
+    w._open_move("hot")
+    assert opened == ["settings"]
+    assert "not configured" in w.statusBar().currentMessage()

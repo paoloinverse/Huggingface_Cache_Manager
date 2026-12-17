@@ -21,6 +21,7 @@ Risk-note compliance: every fatal-ish surface goes through the overridable
 """
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 from PySide6.QtCore import (
@@ -49,6 +50,7 @@ from PySide6.QtWidgets import (
 
 from ..config import Config
 from ..models import CacheScan, CacheState, ModelEntry, MoveStyle
+from ..operations import MoveBatchResult, execute_move, preflight_move
 from ..scanner import format_bytes, scan_cache
 from ..workers import OperationWorker, TaskRunner
 from .delegates import (
@@ -155,6 +157,10 @@ class MainWindow(QMainWindow):
         # -- worker runner (SP-07 req. 10) -------------------------------------#
         self._runner = TaskRunner(self)
         self._wire_runner()
+        # one-shot hook invoked by ``operationFinished`` *before* any default
+        # handling — SP-08's move batch uses it for the status line, the custom
+        # destination memory (req. 17) and the post-move rescan (req. 16).
+        self._after_operation: object | None = None
 
         # -- wiring -------------------------------------------------------------#
         self._model.dataChanged.connect(self._on_model_data_changed)
@@ -522,15 +528,25 @@ class MainWindow(QMainWindow):
 
     def _on_operation_finished(self, result: object) -> None:
         self._refresh_busy_ui()
-        self.statusBar().showMessage("Operation finished", 5000)
+        hook, self._after_operation = self._after_operation, None
+        if hook is not None:
+            try:
+                hook(result)   # SP-08 move batch: status line + rescan (req. 16)
+            except Exception as exc:  # a broken hook must never strand the UI
+                self.statusBar().showMessage(f"Operation finished ({exc})", 8000)
+        else:
+            self.statusBar().showMessage("Operation finished", 5000)
 
     def _on_operation_failed(self, message: str) -> None:
-        # req. 10 — error box; routed through the overridable seam (risk note)
+        # req. 10 — error box; routed through the overridable seam (risk note).
+        # SP-08: a MoveBlocked/MoveFailed raised inside the batch surfaces here.
+        self._after_operation = None
         self._refresh_busy_ui()
         self._show_error(message)
 
     def _on_operation_cancelled(self) -> None:
-        # exact status word per req. 10
+        # exact status word per req. 10 (SP-08: cancelled moves rolled back)
+        self._after_operation = None
         self._refresh_busy_ui()
         self.statusBar().showMessage("Cancelled", 5000)
 
@@ -687,18 +703,84 @@ class MainWindow(QMainWindow):
         checked = self.checked_models()
         if not checked:  # actions are disabled anyway; belt & braces
             return
+        if preset in ("hot", "cold") and not str(
+            getattr(self._config, f"{preset}_storage_path", "") or ""
+        ).strip():
+            # SP-08 req. 16 — the tier path is unset: guide through Settings first,
+            # then continue into MoveDialog with that preset only once it exists.
+            dlg = SettingsDialog(self._config, save_path=self._config_path, parent=self)
+            if dlg.exec() != QDialog.DialogCode.Accepted:
+                return
+            if not str(getattr(self._config, f"{preset}_storage_path", "") or "").strip():
+                self.statusBar().showMessage(
+                    f"{preset.capitalize()} storage is still not configured.", 8000
+                )
+                return
         dlg = MoveDialog(checked, self._config, preset=preset, parent=self)
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self._on_move(dlg.build_request())
 
     def _on_move(self, request) -> None:
-        """STUB (out of scope until SP-08): announce, emit, do nothing else."""
+        """SP-08 req. 16 — run a confirmed :class:`MoveRequest` through the op pool.
+
+        Emits ``moveRequested`` (public signal contract), then submits ONE
+        operation that walks the models **sequentially** — each with its own
+        preflight + execute, so PRUNE commits recompute blob refcounts from disk
+        and moving two models sharing a blob in one go stays safe.  Refusals
+        (``MoveBlocked``) surface as ``operationFailed`` → error box with the
+        code+reason; cancellation rolls back and shows "Cancelled".  Success:
+        status line, custom-destination memory (req. 17) and a rescan.
+        """
         self.moveRequested.emit(request)
-        dest = request.dest_root if request is not None else "?"
-        style = getattr(getattr(request, "style", None), "value", "?")
-        self.statusBar().showMessage(
-            f"Move to {dest} ({style}): not implemented yet (SP-08)", 8000
-        )
+        models = list(getattr(request, "models", None) or [])
+        dest_root = getattr(request, "dest_root", None)
+        if not models or dest_root is None:
+            self.statusBar().showMessage("Move aborted: no destination selected.", 8000)
+            return
+        style = getattr(request, "style", MoveStyle.SYMLINK)
+        dest_path = Path(dest_root)
+
+        def run_batch(reporter, token) -> MoveBatchResult:
+            results = []
+            t0 = time.perf_counter()
+            for m in models:
+                token.raise_if_cancelled()   # between models (the engine checks per chunk/file)
+                plan = preflight_move(m, dest_path, style, self._scan, self._config)
+                results.append(execute_move(plan, progress=reporter, cancel=token))
+            return MoveBatchResult(
+                models_moved=len(results),
+                moved_bytes=sum(r.moved_bytes for r in results),
+                duration_s=time.perf_counter() - t0,
+                warnings=[w for r in results for w in r.warnings],
+            )
+
+        def after(result: object) -> None:
+            # req. 17 — remember a *custom* destination once the move succeeded
+            known = set()
+            for attr in ("hot_storage_path", "cold_storage_path"):
+                value = str(getattr(self._config, attr, "") or "").strip()
+                if value:
+                    known.add(str(Path(value).expanduser().absolute()))
+            if str(dest_path.absolute()) not in known:
+                self._config.last_custom_move_dir = str(dest_path)
+                self._persist()   # save failure only status-messages (req. 7 pattern)
+            batch = result if isinstance(result, MoveBatchResult) else None
+            n = int(getattr(batch, "models_moved", len(models)))
+            msg = (
+                f"Moved {n} model{'' if n == 1 else 's'}, "
+                f"{format_bytes(int(getattr(batch, 'moved_bytes', 0)))} in "
+                f"{float(getattr(batch, 'duration_s', 0.0)):.1f} s"
+            )
+            warns = list(getattr(batch, "warnings", ()) or ())
+            if warns:
+                msg += f" · {len(warns)} warning(s)"
+            self.statusBar().showMessage(msg, 15000)
+            self.start_scan()   # req. 16 — rescan after the operation finished
+
+        self._after_operation = after
+        worker = self.start_operation(run_batch, label=f"move {len(models)} model(s)")
+        if worker is None:      # a runner guard fired (busy) — drop the hook again
+            self._after_operation = None
 
     def _on_delete_clicked(self) -> None:
         checked = self.checked_models()

@@ -42,6 +42,7 @@ from PySide6.QtCore import (
     Signal,
 )
 
+from .models import Cancelled  # noqa: F401 — re-export (ADL-32)
 from .scanner import scan_cache
 
 logger = logging.getLogger("hf_analyst.workers")
@@ -66,9 +67,9 @@ PROGRESS_MIN_INTERVAL_S = 1.0 / 20.0
 # --------------------------------------------------------------------------- #
 # cancellation primitives (reqs. 3–4)
 # --------------------------------------------------------------------------- #
-class Cancelled(Exception):
-    """Raised by operations that were cancelled; the ONLY exception mapping to
-    ``cancelled()`` instead of ``failed()`` (req. 4)."""
+# ADL-32 (SP-08): :class:`Cancelled` itself moved to ``models.py`` so the
+# headless move engine can raise the exact class this module's workers catch;
+# it is re-imported above and stays part of this module's public surface.
 
 
 class CancelToken:

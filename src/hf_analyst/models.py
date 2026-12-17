@@ -25,6 +25,7 @@ from enum import Enum
 from pathlib import Path
 
 __all__ = [
+    "Cancelled",
     "CacheState",
     "LinkStatus",
     "StorageTier",
@@ -37,6 +38,21 @@ __all__ = [
     "ModelEntry",
     "CacheScan",
 ]
+
+
+# --------------------------------------------------------------------------- #
+# cancellation primitive (ADL-32, SP-08)
+# --------------------------------------------------------------------------- #
+class Cancelled(Exception):
+    """Raised by operations that were cancelled; the ONLY exception mapping to
+    a worker ``cancelled()`` instead of ``failed()``.
+
+    Lives here (not in :mod:`hf_analyst.workers`) so headless modules — above
+    all ``operations.py`` — can raise the exact class ``OperationWorker.run``
+    catches without importing Qt.  ``workers`` re-exports it, so every existing
+    ``from hf_analyst.workers import Cancelled`` keeps working with identical
+    class identity.
+    """
 
 
 # --------------------------------------------------------------------------- #
