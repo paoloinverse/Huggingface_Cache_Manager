@@ -7,10 +7,13 @@ red Delete accent, menus (req. 6), config autoload/persistence incl. window
 geometry/state/column widths via ``QByteArray`` base64 (req. 7) and an
 empty-state guidance page when the cache root is missing (req. 9).
 
-Scanning runs **synchronously** here behind a seam: :meth:`MainWindow.start_scan`
-→ :meth:`MainWindow._start_scan` → :meth:`MainWindow._do_scan`.  SP-07 replaces
-the body of ``_start_scan`` with the ScanWorker launch; everything else (button
-wiring, status labels, empty-state handling) stays as-is.
+Scanning is **asynchronous** since SP-07: :meth:`MainWindow.start_scan` →
+:meth:`MainWindow._start_scan` submits a ``ScanWorker`` to the window's
+:class:`~hf_analyst.workers.TaskRunner`; results arrive via ``scanFinished`` →
+:meth:`apply_scan`, progress via the status-bar progress bar + message, and the
+status bar grows a Cancel button while anything runs (req. 10).  On close the
+runner is cancelled and awaited for up to :data:`SHUTDOWN_WAIT_MS` before the
+window may go away (req. 11).
 
 Risk-note compliance: every fatal-ish surface goes through the overridable
 :meth:`MainWindow._show_error`; dialogs are only opened from action handlers
@@ -36,6 +39,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QProgressBar,
+    QPushButton,
     QStackedWidget,
     QToolBar,
     QTreeView,
@@ -46,6 +50,7 @@ from PySide6.QtWidgets import (
 from ..config import Config
 from ..models import CacheScan, CacheState, ModelEntry, MoveStyle
 from ..scanner import format_bytes, scan_cache
+from ..workers import OperationWorker, TaskRunner
 from .delegates import (
     RED,
     QuantDelegate,
@@ -62,10 +67,13 @@ from .dialogs import (
 )
 from .tree_model import COLUMN_COUNT, CacheFilterProxy, CacheTreeModel
 
-__all__ = ["MainWindow", "SEARCH_DEBOUNCE_MS"]
+__all__ = ["MainWindow", "SEARCH_DEBOUNCE_MS", "SHUTDOWN_WAIT_MS"]
 
 #: req. 2 — search input debounce before the proxy filter re-evaluates
 SEARCH_DEBOUNCE_MS = 150
+
+#: SP-07 req. 11 — how long ``closeEvent`` waits for cancelled workers to exit
+SHUTDOWN_WAIT_MS = 5000
 
 #: maximum pixel width of the elided cache-root status label (req. 4)
 ROOT_LABEL_MAX_WIDTH = 420
@@ -144,6 +152,10 @@ class MainWindow(QMainWindow):
         self._build_menus()
         self._build_statusbar()
 
+        # -- worker runner (SP-07 req. 10) -------------------------------------#
+        self._runner = TaskRunner(self)
+        self._wire_runner()
+
         # -- wiring -------------------------------------------------------------#
         self._model.dataChanged.connect(self._on_model_data_changed)
 
@@ -185,6 +197,11 @@ class MainWindow(QMainWindow):
     @property
     def scan(self) -> CacheScan | None:
         return self._scan
+
+    @property
+    def runner(self) -> TaskRunner:
+        """The window's :class:`TaskRunner` (SP-07; tests + SP-08/09 use it)."""
+        return self._runner
 
     @property
     def stack(self) -> QStackedWidget:
@@ -420,15 +437,39 @@ class MainWindow(QMainWindow):
         self.progress_bar.setVisible(False)  # hidden until a worker runs (SP-07)
         sb.addPermanentWidget(self.progress_bar)
 
+        # SP-07 req. 10 — Cancel button, only visible while the runner is busy
+        self.btn_cancel = QPushButton("Cancel")
+        self.btn_cancel.setObjectName("cancelButton")
+        self.btn_cancel.setToolTip(
+            "Cancel the running scan/operation (cooperative; safe between steps)"
+        )
+        self.btn_cancel.setVisible(False)
+        self.btn_cancel.clicked.connect(self._on_cancel_clicked)
+        sb.addPermanentWidget(self.btn_cancel)
+
     # ------------------------------------------------------------------ #
     # scanning seam (req. 8 — SP-07 swaps in the worker here)
     # ------------------------------------------------------------------ #
     def _start_scan(self):
-        """SP-07 replaces THIS body with ``ScanWorker`` start + progress wiring."""
-        return self._do_scan()
+        """SP-07 req. 10 — submit an async ``ScanWorker``; return it (or ``None``).
+
+        The result no longer comes back synchronously: it arrives via the
+        runner's ``scanFinished`` relay → :meth:`apply_scan`.  While any worker
+        runs the call is a no-op returning ``None`` (the Rescan button is
+        disabled meanwhile; this also guards programmatic callers).
+        """
+        if self._runner.busy:
+            return None
+        worker = self._runner.submit_scan(None, self._config)
+        self._refresh_busy_ui()
+        return worker
 
     def _do_scan(self):
-        """Synchronous scan (current stand-in for the worker); never modal."""
+        """Synchronous scan helper — the pre-SP-07 code path.
+
+        Kept for tests/tools that want blocking behaviour; the application
+        itself scans through :meth:`_start_scan` + the TaskRunner now.
+        """
         app = QApplication.instance()
         if app is not None:
             app.setOverrideCursor(Qt.CursorShape.WaitCursor)
@@ -443,6 +484,89 @@ class MainWindow(QMainWindow):
         return scan
 
     # ------------------------------------------------------------------ #
+    # worker integration (SP-07 reqs. 10/11)
+    # ------------------------------------------------------------------ #
+    def _wire_runner(self) -> None:
+        """Connect the runner's relay signals once; slots run on this thread."""
+        r = self._runner
+        r.progress.connect(self._on_worker_progress)
+        r.scanFinished.connect(self._on_scan_finished)
+        r.scanFailed.connect(self._on_scan_failed)
+        r.scanCancelled.connect(self._on_scan_cancelled)
+        r.operationFinished.connect(self._on_operation_finished)
+        r.operationFailed.connect(self._on_operation_failed)
+        r.operationCancelled.connect(self._on_operation_cancelled)
+
+    def _on_worker_progress(self, percent: int, message: str) -> None:
+        """req. 10 — relayed progress → status-bar bar + message."""
+        if percent < 0:                      # indeterminate work in flight
+            self.progress_bar.setRange(0, 0)
+            self.progress_bar.setValue(0)
+        else:
+            self.progress_bar.setRange(0, 100)
+            self.progress_bar.setValue(int(percent))
+        if message:
+            self.statusBar().showMessage(message)
+
+    def _on_scan_finished(self, scan: CacheScan) -> None:
+        self.apply_scan(scan)
+        self._refresh_busy_ui()
+
+    def _on_scan_failed(self, message: str) -> None:
+        self._refresh_busy_ui()
+        self._show_error(f"Cache scan failed:\n{message}")
+
+    def _on_scan_cancelled(self) -> None:
+        self._refresh_busy_ui()
+        self.statusBar().showMessage("Scan cancelled", 5000)
+
+    def _on_operation_finished(self, result: object) -> None:
+        self._refresh_busy_ui()
+        self.statusBar().showMessage("Operation finished", 5000)
+
+    def _on_operation_failed(self, message: str) -> None:
+        # req. 10 — error box; routed through the overridable seam (risk note)
+        self._refresh_busy_ui()
+        self._show_error(message)
+
+    def _on_operation_cancelled(self) -> None:
+        # exact status word per req. 10
+        self._refresh_busy_ui()
+        self.statusBar().showMessage("Cancelled", 5000)
+
+    def _on_cancel_clicked(self) -> None:
+        self.btn_cancel.setEnabled(False)   # re-enabled by _refresh_busy_ui
+        self.statusBar().showMessage("Cancelling…", 3000)
+        self._runner.cancel_current()
+
+    def start_operation(self, fn, *, label: str = "operation") -> OperationWorker | None:
+        """SP-08/SP-09 entry point: submit an operation **with busy-UI gating**.
+
+        ``fn(reporter, token)`` runs on the single-threaded op pool; terminal
+        results arrive via the runner relays wired in :meth:`_wire_runner`
+        (``operationFinished`` / ``operationFailed`` → error box /
+        ``operationCancelled`` → status "Cancelled"), each followed by an
+        automatic busy-UI refresh.  Propagates the runner's
+        ``RuntimeError("operation in progress")`` while another operation runs
+        (req. 5); a concurrently running *scan* is allowed — the pools are
+        separate and dialog plans carry their own model lists.
+        """
+        worker = self._runner.submit_operation(fn, label=label)
+        self._refresh_busy_ui()
+        return worker
+
+    def _refresh_busy_ui(self) -> None:
+        """Show/hide progress + Cancel and re-gate the action buttons."""
+        busy = self._runner.busy
+        self.progress_bar.setVisible(busy)
+        self.btn_cancel.setVisible(busy)
+        self.btn_cancel.setEnabled(True)
+        if not busy:
+            self.progress_bar.setRange(0, 100)
+            self.progress_bar.setValue(0)
+        self._update_action_states()
+
+    # ------------------------------------------------------------------ #
     # UI state refresh
     # ------------------------------------------------------------------ #
     def _on_model_data_changed(self, _top_left, _bottom_right, roles) -> None:
@@ -452,10 +576,18 @@ class MainWindow(QMainWindow):
             self._refresh_status_labels()
 
     def _update_action_states(self) -> None:
-        """req. 5 — enabling driven by the *checked* models, not view selection."""
+        """req. 5 — enabling driven by the *checked* models, not view selection.
+
+        SP-07 req. 10 additionally gates every action off while a worker runs
+        (Rescan included), so the busy UI can never be stacked on top of a scan.
+        """
+        blocked = self._runner.busy
         checked = self.checked_models()
-        has_checked = bool(checked)
-        any_incomplete = any(_is_incomplete_or_aborted(m) for m in checked)
+        has_checked = bool(checked) and not blocked
+        any_incomplete = (not blocked) and any(
+            _is_incomplete_or_aborted(m) for m in checked
+        )
+        self.act_rescan.setEnabled(not blocked)
         self.act_redownload.setEnabled(any_incomplete)
         for act in (self.act_move_hot, self.act_move_cold, self.act_move_elsewhere):
             act.setEnabled(has_checked)
@@ -672,6 +804,10 @@ class MainWindow(QMainWindow):
         return True
 
     def closeEvent(self, event) -> None:
+        # SP-07 req. 11 — stop workers before the window (and their pools) die
+        if not self._shutdown_workers():
+            event.ignore()
+            return
         try:
             self._config.window_geometry = _bytes_to_str(self.saveGeometry())
             self._config.window_state = _bytes_to_str(self.saveState())
@@ -688,6 +824,38 @@ class MainWindow(QMainWindow):
             # req. 7: non-fatal message box, routed for test override (risk note)
             self._show_error(f"Settings could not be saved:\n{exc}")
         super().closeEvent(event)
+
+    def _shutdown_workers(self) -> bool:
+        """req. 11 — cancel everything running and wait up to ``SHUTDOWN_WAIT_MS``.
+
+        Returns ``True`` when it is safe to close (nothing was running, or the
+        pools went idle in time).  When an operation is *still* mid-copy after
+        the grace period the user is asked before force-quitting — SP-08's move
+        journal will make such an interruption recoverable.
+        """
+        runner = self._runner
+        if not runner.busy:
+            return True
+        runner.cancel_current()
+        if runner.wait(SHUTDOWN_WAIT_MS):
+            return True
+        return self._ask_shutdown(
+            "A file operation is still running.\n\n"
+            "Closing now interrupts it mid-copy; the cache stays consistent on "
+            "disk, but the move may need to be repeated later.\n\nQuit anyway?"
+        )
+
+    def _ask_shutdown(self, text: str) -> bool:
+        """Overridable (risk note): shutdown confirm — ``True`` = quit anyway."""
+        box = QMessageBox(
+            QMessageBox.Icon.Warning,
+            "HF Cache Analyst",
+            text,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+            parent=self,
+        )
+        return box.exec() == int(QMessageBox.DialogCode.Yes)
 
     def _restore_window_state(self) -> None:
         try:
@@ -752,4 +920,5 @@ def _bytes_to_str(qba: QByteArray | None) -> str | None:
     return bytes(qba.toBase64()).decode("ascii")
 
 
-# --- SP-07: worker infrastructure plugs into MainWindow._start_scan ---------
+# --- SP-08/SP-09: move/delete/redownload plug into runner.submit_operation +
+# --- the moveRequested / deleteRequested / redownloadRequested signals ------

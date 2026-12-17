@@ -6,7 +6,7 @@
 | **Milestones** | prerequisite for M6–M8 |
 | **Depends on** | SP-06 |
 | **Blocks** | SP-08, SP-09 |
-| **Status** | ☐ Not started |
+| **Status** | ✅ Done (2026-12-17) — see tracking.md LOG |
 
 ## Goal
 Move all slow work off the GUI thread behind one small, well-tested worker layer: scanning, file operations, and (in SP-09) downloads. Uniform progress + cancel semantics, serialized destructive work, and no Qt object touched from a worker thread.

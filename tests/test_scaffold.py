@@ -31,7 +31,10 @@ def test_core_imports_headless():
 
 
 def test_no_qt_import_outside_ui():
-    allowed = {SRC / "ui", SRC / "main.py"}
+    # index convention (00-index.md): Qt imports are allowed ONLY in
+    # hf_analyst.ui.*, hf_analyst.workers (SP-07) and hf_analyst.main — the
+    # allow-list grew with workers.py when SP-00's guard predated it.
+    allowed = {SRC / "ui", SRC / "main.py", SRC / "workers.py"}
     offenders = []
     for path in SRC.rglob("*.py"):
         if any(path == a or a in path.parents for a in allowed):

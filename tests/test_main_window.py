@@ -8,6 +8,9 @@ empty-state page, status-bar labels/tooltips and the red Delete accent.
 from __future__ import annotations
 
 import json
+import threading
+import time
+from pathlib import Path
 
 import pytest
 from PySide6.QtCore import QByteArray, Qt
@@ -309,21 +312,146 @@ def test_menus_match_spec(make_window):
     assert help_texts == ["About"]
 
 
-def test_start_scan_seam_delegates_to_do_scan(make_window, monkeypatch):
-    """req. 8 — start_scan → _start_scan → _do_scan; SP-07 swaps the middle body."""
-    w = make_window()
-    calls: list[int] = []
+# --------------------------------------------------------------------------- #
+# SP-07 worker integration — start_scan is asynchronous through the TaskRunner
+# --------------------------------------------------------------------------- #
+def _pump(app, predicate, timeout_s: float = 10.0) -> bool:
+    deadline = time.monotonic() + timeout_s
+    while not predicate() and time.monotonic() < deadline:
+        app.processEvents()
+        time.sleep(0.002)
+    return bool(predicate())
 
-    def fake_do_scan():
-        calls.append(1)
-        return "SENTINEL"
 
-    monkeypatch.setattr(w, "_do_scan", fake_do_scan)
-    assert w.start_scan() == "SENTINEL"
-    assert calls == [1]
-    # the toolbar Rescan action drives the same seam
-    w.act_rescan.trigger()
-    assert calls == [1, 1]
+def _isolated_cfg(tmp_path) -> Config:
+    """Config pointing at an existing-but-empty hub dir (instant, isolated scan)."""
+    cfg = Config()
+    hub = tmp_path / "hub"
+    hub.mkdir(exist_ok=True)
+    cfg.cache_root_override = str(hub)
+    return cfg
+
+
+def test_start_scan_submits_async_via_task_runner(make_window, tmp_path, monkeypatch):
+    """SP-07 req. 10 — start_scan submits a ScanWorker instead of blocking.
+
+    Replaces SP-06's ``test_start_scan_seam_delegates_to_do_scan``: the seam's
+    docstring itself anticipated this swap ("SP-07 replaces the middle body").
+    """
+    app = QApplication.instance()
+    w = make_window(config=_isolated_cfg(tmp_path))
+
+    submitted: list[tuple] = []
+    real_submit = w.runner.submit_scan
+
+    def spy_submit(cache_root, config=None):
+        submitted.append((cache_root, config is w.config))
+        return real_submit(cache_root, config)
+
+    monkeypatch.setattr(w.runner, "submit_scan", spy_submit)
+
+    worker = w.start_scan()
+    assert submitted == [(None, True)]      # None root ⇒ discovery via config (SP-06 semantics)
+    assert worker is not None and w.runner.busy
+
+    # busy gating (req. 10): actions off, progress bar + Cancel visible
+    assert not w.act_rescan.isEnabled()
+    assert not w.btn_cancel.isHidden()
+    assert not w.progress_bar.isHidden()
+    # a second start_scan while busy is a guarded no-op
+    assert w.start_scan() is None
+
+    # the async result lands via scanFinished → apply_scan, UI un-busy afterwards
+    assert _pump(app, lambda: not w.runner.busy and w.scan is not None)
+    assert w.act_rescan.isEnabled()
+    assert w.btn_cancel.isHidden() and w.progress_bar.isHidden()
+
+
+def test_busy_ui_gating_and_cancel_during_slow_scan(make_window, tmp_path, monkeypatch):
+    """Progress bar shows during a real (slowed) scan; Cancel stops the UI state."""
+    app = QApplication.instance()
+    release = threading.Event()
+
+    def slow_scan(root, config=None):
+        deadline = time.monotonic() + 5.0
+        while not release.is_set() and time.monotonic() < deadline:
+            time.sleep(0.005)
+        return CacheScan(cache_root=Path(str(root)) if root else Path("/x"))
+
+    import hf_analyst.workers as workers_mod
+
+    monkeypatch.setattr(workers_mod, "scan_cache", slow_scan)
+    w = make_window(config=_isolated_cfg(tmp_path))
+
+    w.start_scan()
+    # wait for the queued progress(-1, …) relay itself to reach the bar
+    # (the bar is already visible synchronously from _start_scan — waiting on
+    # visibility alone would race the event delivery)
+    assert _pump(app, lambda: w.progress_bar.maximum() == 0), "indeterminate emit never arrived"
+    assert not w.progress_bar.isHidden()        # indeterminate mode (range 0..0)
+    assert not w.act_rescan.isEnabled()
+    assert not w.act_delete.isEnabled()
+    assert not w.btn_cancel.isHidden()
+
+    # user hits Cancel: token set, and when the fake scan returns its result is
+    # dropped ⇒ no apply_scan, but the busy UI must clear with "Scan cancelled"
+    w.btn_cancel.click()
+    release.set()
+    assert _pump(app, lambda: not w.runner.busy)
+    assert w.scan is None                       # result discarded (req. 2 semantics)
+    assert w.statusBar().currentMessage() == "Scan cancelled"
+    assert w.act_rescan.isEnabled() and w.btn_cancel.isHidden()
+
+
+def test_operation_failure_routes_to_error_box(make_window, monkeypatch, tmp_path):
+    """req. 10 — operationFailed → error box (overridable) + busy UI cleared."""
+    app = QApplication.instance()
+    w = make_window(config=_isolated_cfg(tmp_path))
+
+    captured: list[str] = []
+    monkeypatch.setattr(w, "_show_error", captured.append)
+
+    def boom(rep, tok):
+        raise ValueError("boom-op")
+
+    w.start_operation(boom, label="failing-op")   # SP-08/09 entry point
+    assert _pump(app, lambda: bool(captured) and not w.runner.busy)
+    assert "ValueError" in captured[0] and "boom-op" in captured[0]
+    assert w.act_rescan.isEnabled()
+    assert w.progress_bar.isHidden() and w.btn_cancel.isHidden()
+
+
+def test_close_during_busy_operation_asks_user(make_window, monkeypatch, tmp_path):
+    """req. 11 — still busy after the grace period ⇒ user confirms before quitting."""
+    app = QApplication.instance()
+    w = make_window(config=_isolated_cfg(tmp_path))
+
+    gate = threading.Event()
+
+    def blocker(rep, tok):
+        deadline = time.monotonic() + 5.0
+        while not (gate.is_set() or tok.is_cancelled()) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        return None
+
+    w.start_operation(blocker, label="stuck-op")
+    # start_operation gates the busy UI immediately (req. 10)
+    assert not w.act_rescan.isEnabled() and not w.btn_cancel.isHidden()
+    asked: list[str] = []
+    # pretend the 5 s grace period expired without the pool going idle,
+    # and the user answers "No" — the window must stay open
+    monkeypatch.setattr(w.runner, "wait", lambda timeout_ms=5000: False)
+    monkeypatch.setattr(w, "_ask_shutdown", lambda text: (asked.append(text), False)[1])
+
+    w.close()
+    assert asked and "still running" in asked[0]
+
+    # let the operation wind down so teardown/close is clean; a second close
+    # proceeds silently (``_shutdown_workers`` short-circuits when idle — no
+    # patched ``wait``/ask needed anymore)
+    gate.set()
+    assert _pump(app, lambda: not w.runner.busy)
+    w.close()
 
 
 # --------------------------------------------------------------------------- #
@@ -375,10 +503,16 @@ def test_close_event_save_error_is_nonfatal(make_window, tmp_path, monkeypatch):
 # --------------------------------------------------------------------------- #
 # settings wiring & delete accent (req. 5, 7)
 # --------------------------------------------------------------------------- #
-def test_settings_action_applies_and_rescans(make_window, monkeypatch):
-    w = make_window()
+def test_settings_action_applies_and_rescans(make_window, monkeypatch, tmp_path):
+    w = make_window(config=_isolated_cfg(tmp_path))
     calls: list[int] = []
-    monkeypatch.setattr(w, "_do_scan", lambda: calls.append(1))
+    real_submit = w.runner.submit_scan
+
+    def spy_submit(cache_root, config=None):  # SP-07: async submit replaces _do_scan spying
+        calls.append(1)
+        return real_submit(cache_root, config)
+
+    monkeypatch.setattr(w.runner, "submit_scan", spy_submit)
 
     class FakeSettingsDialog:
         def __init__(self, config, *, save_path=None, parent=None):
@@ -389,7 +523,7 @@ def test_settings_action_applies_and_rescans(make_window, monkeypatch):
 
     monkeypatch.setattr(mw_module, "SettingsDialog", FakeSettingsDialog)
     w.act_settings.trigger()
-    assert calls == [1]  # apply_config() → start_scan() → spied _do_scan
+    assert calls == [1]  # apply_config() → start_scan() → runner.submit_scan (SP-07)
 
 
 def test_delete_button_gets_red_accent(make_window):

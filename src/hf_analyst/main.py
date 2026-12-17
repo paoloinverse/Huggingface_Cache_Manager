@@ -4,13 +4,15 @@ Modes
 -----
 ``(default)``       GUI: Fusion style, app name *HF Cache Analyst*, desktop file
                     name ``hf-cache-analyst``, config autoloaded by the window,
-                    one synchronous scan behind the SP-07 seam, then the event loop.
+                    one asynchronous scan via the SP-07 TaskRunner, then the
+                    event loop.
 ``--scan-only``     headless JSON dump of :meth:`CacheScan.to_json` to stdout and
                     exit — Qt is never imported on this path.  ``--cache ROOT``
                     scans that root; without it the root comes from discovery
                     (config override → env vars → default).
-``--self-test``     offscreen smoke test: build the window, scan, print a
-                    ``models=N`` log line, close after 800 ms, exit 0.
+``--self-test``     offscreen smoke test: build the window, wait for the async
+                    first scan (SP-07), print a ``models=N`` log line, close
+                    after 800 ms, exit 0.
 
 Unknown flags abort with argparse's standard exit code **2**.
 """
@@ -19,6 +21,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+import time
 import traceback
 
 
@@ -97,14 +100,46 @@ def _run_gui(*, self_test: bool) -> int:
     config = Config.load()
     window = MainWindow(config)
     window.show()
-    scan = window.start_scan()  # synchronous here; SP-07 moves this behind a worker
+    window.start_scan()  # async via TaskRunner (SP-07); result lands in apply_scan
 
     if self_test:
+        scan = _wait_for_first_scan(window, app)  # pump events until delivered
+        if scan is None:
+            print(
+                "[self-test] FAILED: first scan did not complete in time",
+                file=sys.stderr,
+            )
+            return 1  # no graceful close while a worker may still be stuck
         _print_self_test_line(scan)
         QTimer.singleShot(800, lambda: (window.close(), app.quit()))
         return int(app.exec())
 
     return int(app.exec())
+
+
+def _wait_for_first_scan(window, app, timeout_s: float = 30.0):
+    """Pump the event loop until the async first scan (SP-07) has been applied.
+
+    Returns the delivered :class:`~hf_analyst.models.CacheScan`, or ``None``
+    when the worker reported failure or the deadline passed — the self-test
+    turns that into a non-zero exit instead of a misleading ``models=0`` line.
+    """
+    state: dict = {"scan": None, "failed": False}
+
+    def _on_finished(scan) -> None:
+        state["scan"] = scan
+
+    def _on_failed(message: str) -> None:
+        state["failed"] = True
+        print(f"[self-test] scan failed: {message}", file=sys.stderr)
+
+    window.runner.scanFinished.connect(_on_finished)
+    window.runner.scanFailed.connect(_on_failed)
+    deadline = time.monotonic() + timeout_s
+    while state["scan"] is None and not state["failed"] and time.monotonic() < deadline:
+        app.processEvents()
+        time.sleep(0.005)
+    return state["scan"]
 
 
 def _print_self_test_line(scan) -> None:
