@@ -21,17 +21,24 @@ from hf_analyst.models import (
     CacheScan,
     CacheState,
     FileEntry,
+    LayoutKind,
     LinkStatus,
     ModelEntry,
+    ModelRoot,
     MountInfo,
+    RootKind,
     StorageTier,
     SymlinkChain,
     SymlinkHop,
 )
+from hf_analyst.multiscan import scan_roots
+from hf_analyst.roots import make_root
 from hf_analyst.scanner import scan_cache
 from hf_analyst.ui.tree_model import (
     COLUMNS,
     COLUMN_COUNT,
+    LEGACY_ROOT_ID,
+    ROOT_ID_ROLE,
     SORT_ROLE,
     CacheFilterProxy,
     CacheTreeModel,
@@ -39,6 +46,9 @@ from hf_analyst.ui.tree_model import (
     FileNode,
     ModelNode,
     OrgNode,
+    RootNode,
+    chain_summary,
+    model_key,
 )
 
 DISPLAY = Qt.ItemDataRole.DisplayRole
@@ -129,7 +139,7 @@ def walk(model_: CacheTreeModel | CacheFilterProxy, parent=QModelIndex()):
         for r in range(model_.rowCount(ix)):
             i2 = model_.index(r, 0, ix)
             node = model_.data(i2, USERROLE)
-            if not isinstance(node, (OrgNode, ModelNode, DetailNode, FileNode)):
+            if not isinstance(node, (RootNode, OrgNode, ModelNode, DetailNode, FileNode)):
                 node = None
             out.append((depth, node, str(model_.data(i2, DISPLAY) or "")))
             rec(i2, depth + 1)
@@ -138,12 +148,28 @@ def walk(model_: CacheTreeModel | CacheFilterProxy, parent=QModelIndex()):
     return out
 
 
-def org_row(m: CacheTreeModel, org: str) -> QModelIndex:
+def root_row(m: CacheTreeModel, root_id: str | None = None) -> QModelIndex:
+    """Column-0 index of the first root row (or the one matching ``root_id``)."""
     for r in range(m.rowCount()):
         i = m.index(r, 0, QModelIndex())
         node = m.node_for(i)
-        if isinstance(node, OrgNode) and node.org == org:
-            return i
+        if isinstance(node, RootNode):
+            if root_id is None or node.root.id == root_id:
+                return i
+    raise AssertionError(f"no root row {root_id!r}")
+
+
+def org_row(m: CacheTreeModel, org: str, root_id: str | None = None) -> QModelIndex:
+    """Column-0 index of an org row (searches the given/first root by default)."""
+    roots = [root_row(m, root_id)] if root_id is not None else [
+        m.index(r, 0, QModelIndex()) for r in range(m.rowCount())
+    ]
+    for rn in roots:
+        for r in range(m.rowCount(rn)):
+            i = m.index(r, 0, rn)
+            node = m.node_for(i)
+            if isinstance(node, OrgNode) and node.org == org:
+                return i
     raise AssertionError(f"no org row {org!r}")
 
 
@@ -205,7 +231,11 @@ def test_columns_and_header(qapp):
 def test_two_org_hierarchy(qapp, shared_blob_cache):
     scan = scan_cache(shared_blob_cache.root)
     m = build(qapp, scan)
-    orgs = [m.node_for(m.index(r, 0)).org for r in range(m.rowCount())]
+    # SP-13: root level is always present; legacy scan synthesises one root
+    assert m.rowCount() == 1
+    rn = root_row(m)
+    assert isinstance(m.node_for(rn), RootNode)
+    orgs = [m.node_for(m.index(r, 0, rn)).org for r in range(m.rowCount(rn))]
     assert sorted(orgs) == ["nokeepai", "unsloth"]
     unsloth = org_row(m, "unsloth")
     repos = sorted(
@@ -344,6 +374,10 @@ def test_file_row_roles_and_chain_tooltip(qapp, two_org_scan):
 
 def test_flags_checkable_rules(qapp, two_org_scan):
     m = build(qapp, two_org_scan)
+    rn = root_row(m)
+    assert m.flags(rn) & FLAG_CHECKABLE and m.flags(rn) & FLAG_ENABLED
+    for c in range(1, COLUMN_COUNT):
+        assert not m.flags(cell(rn, c)) & FLAG_CHECKABLE
     org = org_row(m, "acme")
     f = m.flags(org)
     assert f & FLAG_CHECKABLE and f & FLAG_ENABLED and f & FLAG_SELECTABLE
@@ -478,21 +512,47 @@ def test_set_scan_preserves_checks_by_repo(qapp, two_org_scan):
 def test_stats_and_lookup_api(qapp, two_org_scan):
     m = build(qapp, two_org_scan)
     empty = m.stats()
-    assert empty == {"checked_count": 0, "total_models": 3,
-                     "checked_bytes": 0, "checked_exclusive_bytes": 0}
+    assert {k: empty[k] for k in ("checked_count", "total_models", "checked_bytes",
+                                  "checked_exclusive_bytes")} == {
+        "checked_count": 0, "total_models": 3,
+        "checked_bytes": 0, "checked_exclusive_bytes": 0,
+    }
+    assert empty["by_root"] == {LEGACY_ROOT_ID: {
+        "checked_count": 0, "total_models": 3,
+        "checked_bytes": 0, "checked_exclusive_bytes": 0,
+    }}
     m.set_checked(["acme/alpha", "badco/gamma"])
     st = m.stats()
     assert st["checked_count"] == 2
     assert st["checked_bytes"] == 50_000 + 300_000          # logical sums (req. 4)
+    assert st["by_root"][LEGACY_ROOT_ID]["checked_count"] == 2
     idx = m.index_for_repo("acme/beta-x")
     assert idx.isValid()
     assert isinstance(m.node_for(idx), ModelNode)
     assert not m.index_for_repo("nope/nope").isValid()
+    # SP-13 lookup API on the synthesised legacy root
+    assert m.root_ids() == [LEGACY_ROOT_ID]
+    assert m.index_for_root(LEGACY_ROOT_ID) == root_row(m)
+    assert not m.index_for_root("nope").isValid()
+    key = model_key(two_org_scan.models[0])
+    assert key == (LEGACY_ROOT_ID, "acme/alpha")
+    assert m.index_for_key(key) == m.index_for_repo("acme/alpha")
+    assert [x.repo_id for x in m.models_in_root(LEGACY_ROOT_ID)] == [
+        "acme/alpha", "acme/beta-x", "badco/gamma"]
+    assert m.checked_keys() == [(LEGACY_ROOT_ID, "acme/alpha"),
+                                (LEGACY_ROOT_ID, "badco/gamma")]
+    assert {k: [x.repo_id for x in v] for k, v in m.checked_models_by_root().items()} == {
+        LEGACY_ROOT_ID: ["acme/alpha", "badco/gamma"],
+    }
 
 
 def test_empty_scan_builds_empty_model(qapp):
     m = build(qapp, CacheScan())
-    assert m.rowCount() == 0 and m.columnCount() == COLUMN_COUNT
+    # SP-13 req. 1: a legacy scan still synthesises exactly one root row
+    assert m.rowCount() == 1 and m.columnCount() == COLUMN_COUNT
+    rn = root_row(m)
+    assert isinstance(m.node_for(rn), RootNode)
+    assert m.rowCount(rn) == 0
     assert m.scan is not None
     assert m.checked_models() == [] and m.stats()["total_models"] == 0
     m.set_scan(None)  # None is tolerated (empty tree, no crash)
@@ -531,17 +591,19 @@ def test_proxy_org_accepted_by_descendant_only(qapp, shared_blob_cache):
     proxy = CacheFilterProxy()
     proxy.setSourceModel(m)
     proxy.set_search_text("dflash")  # only inside a deep file path of the Qwen model
-    root = QModelIndex()
+    root_parent = QModelIndex()
+    root_idx = m.index(0, 0, root_parent)   # synthesised legacy root
 
-    def source_row(org: str) -> int:
-        for r in range(m.rowCount(root)):
-            node = m.node_for(m.index(r, 0, root))
+    def org_source_row(org: str) -> int:
+        for r in range(m.rowCount(root_idx)):
+            node = m.node_for(m.index(r, 0, root_idx))
             if isinstance(node, OrgNode) and node.org == org:
                 return r
         raise AssertionError(org)
 
-    assert proxy.filterAcceptsRow(source_row("unsloth"), root) is True   # req. 6 rule
-    assert proxy.filterAcceptsRow(source_row("nokeepai"), root) is False
+    assert proxy.filterAcceptsRow(0, root_parent) is True               # via descendant
+    assert proxy.filterAcceptsRow(org_source_row("unsloth"), root_idx) is True
+    assert proxy.filterAcceptsRow(org_source_row("nokeepai"), root_idx) is False
     visible = {n.model.repo_id for _, n, _ in walk(proxy) if isinstance(n, ModelNode)}
     assert visible == {"unsloth/Qwen4-35B-A3B-GGUF"}
 
@@ -560,7 +622,7 @@ def test_proxy_state_filter_hide_mode(qapp, two_org_scan):
     models = {n.model.repo_id for _, n, _ in rows if isinstance(n, ModelNode)}
     assert orgs == {"acme"}                            # only the aborted model's org
     assert models == {"acme/beta-x"}
-    assert any(d == 2 and t.startswith("Problems") for d, n, t in rows if isinstance(n, DetailNode))
+    assert any(d == 3 and t.startswith("Problems") for d, n, t in rows if isinstance(n, DetailNode))
     proxy.set_hide_filtered(False)
     proxy.set_state_filter(set())                      # empty set = all (req. 6)
     assert len(walk(proxy)) == full_rows
@@ -581,11 +643,11 @@ def test_proxy_sort_size_numeric(qapp, two_org_scan):
     assert int(proxy.sortRole()) == SORT_ROLE          # req. 6 pins UserRole+1
     # fixture: acme{alpha 50k, beta-x 2M}, badco{gamma 300k}
     def root_models_and_sizes(p):
-        """[(repo_id|None, org_or_None, sortsize)] for every visible model row."""
+        """[(repo_id, org, sortsize)] for every visible model row."""
         out = []
-        root = QModelIndex()
-        for r in range(p.rowCount(root)):
-            oix = p.index(r, 0, root)
+        top = p.index(0, 0, QModelIndex())   # the synthesised root
+        for r in range(p.rowCount(top)):
+            oix = p.index(r, 0, top)
             onode = p.data(oix, USERROLE)
             for rr in range(p.rowCount(oix)):
                 ch = p.index(rr, 0, oix)
@@ -597,9 +659,10 @@ def test_proxy_sort_size_numeric(qapp, two_org_scan):
         return out
 
     def root_order(p):
+        top = p.index(0, 0, QModelIndex())
         return [
-            proxy.data(proxy.index(r, 0, QModelIndex()), USERROLE).org
-            for r in range(p.rowCount(QModelIndex()))
+            p.data(p.index(r, 0, top), USERROLE).org
+            for r in range(p.rowCount(top))
         ]
 
     # ascending: each level sorts by its OWN keys — orgs by summed size
@@ -631,15 +694,16 @@ def test_proxy_sort_state_severity(qapp, two_org_scan):
     proxy.sort(1, Qt.SortOrder.AscendingOrder)         # State column → severity (req. 6)
 
     def root_order():
+        top = proxy.index(0, 0, QModelIndex())
         return [
-            proxy.data(proxy.index(r, 0, QModelIndex()), USERROLE).org
-            for r in range(proxy.rowCount(QModelIndex()))
+            proxy.data(proxy.index(r, 0, top), USERROLE).org
+            for r in range(proxy.rowCount(top))
         ]
 
     rows = []  # (repo_id, severity) over every model row, org by org
-    root = QModelIndex()
-    for r in range(proxy.rowCount(root)):
-        oix = proxy.index(r, 0, root)
+    top = proxy.index(0, 0, QModelIndex())
+    for r in range(proxy.rowCount(top)):
+        oix = proxy.index(r, 0, top)
         for rr in range(proxy.rowCount(oix)):
             ch = proxy.index(rr, 0, oix)
             mn = proxy.data(ch, USERROLE)
@@ -662,7 +726,8 @@ def test_proxy_sort_strings_are_text(qapp, two_org_scan):
     proxy = CacheFilterProxy()
     proxy.setSourceModel(m)
     proxy.sort(0, Qt.SortOrder.AscendingOrder)         # names: casefolded strings
-    org = proxy.index(0, 0, QModelIndex())
+    top = proxy.index(0, 0, QModelIndex())
+    org = proxy.index(0, 0, top)                       # first org under the root
     names = []
     for r in range(proxy.rowCount(org)):
         child = proxy.index(r, 0, org)
@@ -680,8 +745,12 @@ def test_proxy_stats_independent_of_filter(qapp, two_org_scan):
     proxy.setSourceModel(m)
     m.set_checked(["acme/alpha"])
     before = m.stats()
-    assert before == {"checked_count": 1, "total_models": 3,
-                      "checked_bytes": 50_000, "checked_exclusive_bytes": 50_000}
+    assert {k: before[k] for k in ("checked_count", "total_models", "checked_bytes",
+                                   "checked_exclusive_bytes")} == {
+        "checked_count": 1, "total_models": 3,
+        "checked_bytes": 50_000, "checked_exclusive_bytes": 50_000,
+    }
+    assert before["by_root"][LEGACY_ROOT_ID]["checked_count"] == 1
     proxy.set_search_text("gamma")                     # shows ONLY badco/gamma
     visible = [n.model.repo_id for _, n, _ in walk(proxy) if isinstance(n, ModelNode)]
     assert visible == ["badco/gamma"]                  # acme/alpha (checked!) is hidden
@@ -723,3 +792,456 @@ def test_model_tester_two_org_fixture(qapp, two_org_scan):
     proxy.setSourceModel(m)
     proxy.set_search_text("q")
     run_tester_clean(m)  # tester exercises the SOURCE model; proxy just mapped views
+
+
+# --------------------------------------------------------------------------- #
+# SP-13 — multi-root tree: fixture, root rows, tri-state, keys, folder layout
+# --------------------------------------------------------------------------- #
+@pytest.fixture
+def multi_root_scan(shared_blob_cache, unsloth_models, lmstudio_models,
+                    external_hf_cache, generic_models):
+    """5-root scan: HF shared-blob, Unsloth, LM Studio, external HF, models folder."""
+    roots = [
+        make_root(RootKind.HF_CACHE, shared_blob_cache.root, source="test"),
+        make_root(RootKind.UNSLOTH, unsloth_models, source="test"),
+        make_root(RootKind.LMSTUDIO, lmstudio_models, source="test"),
+        make_root(RootKind.HF_CACHE_EXTERNAL, external_hf_cache.root, source="test"),
+        make_root(RootKind.MODELS_FOLDER, generic_models, source="test"),
+    ]
+    scan = scan_roots(roots)
+    return scan, roots
+
+
+def _root_by_kind(scan, kind):
+    return next(r for r in scan.roots if r.kind is kind)
+
+
+def test_legacy_scan_synthesises_one_root(qapp, two_org_scan):
+    """SP-13 req. 1 — a scan without ``roots`` gets exactly one synthesised root."""
+    assert two_org_scan.roots == []
+    m = build(qapp, two_org_scan)
+    assert m.rowCount() == 1
+    rn = m.node_for(m.index(0, 0))
+    assert isinstance(rn, RootNode)
+    r = rn.root
+    assert r.id == LEGACY_ROOT_ID == "hf-main"
+    assert r.kind is RootKind.HF_CACHE
+    assert r.path == Path("/hub")
+    assert r.label == "Hugging Face cache"
+    assert r.display_name == "Hugging Face cache"
+    assert r.layout is LayoutKind.HF_HUB
+    assert r.source == two_org_scan.source
+    assert r.model_count == len(two_org_scan.models) == 3
+    assert r.total_unique_bytes == two_org_scan.total_unique_bytes
+    assert r.total_logical_bytes == two_org_scan.total_logical_bytes
+    assert r.read_only is two_org_scan.read_only
+    assert r.mount is two_org_scan.mount
+    # no disk access: exists reflects path presence only
+    assert not Path("/hub").exists()
+    assert r.exists is True
+    # orgs sit beneath the root, unchanged order
+    orgs = [m.node_for(m.index(i, 0, m.index(0, 0))).org for i in range(m.rowCount(m.index(0, 0)))]
+    assert orgs == ["acme", "badco"]
+    assert m.root_ids() == ["hf-main"]
+
+
+def test_multi_root_hierarchy_row_counts(qapp, multi_root_scan):
+    scan, roots = multi_root_scan
+    m = build(qapp, scan)
+    assert len(scan.roots) == 5
+    assert m.rowCount() == len(scan.roots) == 5
+    assert [n.root.id for n in m.root_nodes] == [r.id for r in scan.roots]
+    assert m.root_ids() == [r.id for r in scan.roots]
+    # top level rows are RootNodes in scan order, each with ROOT_ID_ROLE
+    for i, r in enumerate(scan.roots):
+        idx = m.index(i, 0)
+        node = m.node_for(idx)
+        assert isinstance(node, RootNode)
+        assert node.root is scan.roots[i]
+        assert m.data(idx, ROOT_ID_ROLE) == r.id
+    # every root has org/model descendants; counts agree with ModelRoot facts
+    seen = [n.model for _, n, _ in walk(m) if isinstance(n, ModelNode)]
+    assert len(seen) == len(scan.models)
+    for r in scan.roots:
+        idx = m.index_for_root(r.id)
+        assert idx.isValid()
+        orgs = [m.node_for(m.index(i, 0, idx)) for i in range(m.rowCount(idx))]
+        assert orgs and all(isinstance(o, OrgNode) for o in orgs)
+        assert len(m.models_in_root(r.id)) == r.model_count
+        assert r.model_count > 0
+    # flat folder model (no org) sits under the "(models)" org
+    unsloth_root = _root_by_kind(scan, RootKind.UNSLOTH)
+    org_names = [
+        m.node_for(m.index(i, 0, m.index_for_root(unsloth_root.id))).org
+        for i in range(m.rowCount(m.index_for_root(unsloth_root.id)))
+    ]
+    assert "(models)" in org_names
+    assert "unsloth" in org_names  # publisher/model models group under the publisher
+    flat = m.index_for_key((unsloth_root.id, "Llama-3.2-1B-Instruct"))
+    assert flat.isValid()
+    assert isinstance(m.node_for(flat.parent()), OrgNode)
+    assert m.node_for(flat.parent()).org == "(models)"
+
+
+def test_root_row_all_roles(qapp, multi_root_scan):
+    from hf_analyst.scanner import format_bytes
+
+    scan, _roots = multi_root_scan
+    m = build(qapp, scan)
+    lm = _root_by_kind(scan, RootKind.LMSTUDIO)
+    idx = m.index_for_root(lm.id)
+    node = m.node_for(idx)
+    assert isinstance(node, RootNode) and node.root is lm
+    assert m.data(idx, DISPLAY) == lm.display_name == "LM Studio models"
+    assert m.data(idx, USERROLE) is node
+    assert m.data(idx, ROOT_ID_ROLE) == lm.id
+    assert m.data(idx, ROOT_ID_ROLE) is None or m.data(cell(idx, 2), ROOT_ID_ROLE) is None
+    deco = m.data(idx, DECORATION)
+    assert deco is not None and not deco.isNull()
+    tip0 = m.data(idx, TOOLTIP) or ""
+    assert str(lm.path) in tip0 and "lmstudio" in tip0
+    assert "layout:" in tip0 and "source:" in tip0 and "models:" in tip0
+    # state: worst descendant (Half-GGUF is PARTIAL)
+    assert m.data(cell(idx, 1), DISPLAY) == "Partial"
+    assert m.data(cell(idx, 1), SORT_ROLE) == 2
+    assert "partial 1" in (m.data(cell(idx, 1), TOOLTIP) or "")
+    # size: unique bytes + sort key; tooltip carries N models / unique / logical
+    assert m.data(cell(idx, 2), DISPLAY) == format_bytes(lm.total_unique_bytes)
+    assert m.data(cell(idx, 2), SORT_ROLE) == lm.total_unique_bytes
+    tip2 = m.data(cell(idx, 2), TOOLTIP) or ""
+    assert "2 models" in tip2 and "unique" in tip2 and "logical" in tip2
+    # quants: distinct labels across models (up to 3 + overflow), sort = model count
+    q3 = m.data(cell(idx, 3), DISPLAY)
+    assert "Q4_K_M" in q3 and "Q4_K_S" in q3
+    assert m.data(cell(idx, 3), SORT_ROLE) == len(m.models_in_root(lm.id))
+    assert "Q4_K_M" in (m.data(cell(idx, 3), TOOLTIP) or "")
+    # kind label in col 4 + layout tooltip
+    assert m.data(cell(idx, 4), DISPLAY) == "LM Studio"
+    tip4 = m.data(cell(idx, 4), TOOLTIP) or ""
+    assert "layout" in tip4
+    # path col 5
+    assert m.data(cell(idx, 5), DISPLAY) == str(lm.path)
+    tip5 = m.data(cell(idx, 5), TOOLTIP) or ""
+    assert str(lm.path) in tip5 and "source" in tip5
+
+
+def test_root_quants_overflow_and_empty_root(qapp):
+    """Root col 3 shows at most 3 labels + ``+N``; empty roots show ''."""
+    root = ModelRoot(id="r1", kind=RootKind.MODELS_FOLDER, path=Path("/models"),
+                     layout=LayoutKind.FLAT, model_count=1, total_unique_bytes=10,
+                     total_logical_bytes=10)
+    empty = ModelRoot(id="r2", kind=RootKind.UNSLOTH, path=Path("/empty"),
+                      layout=LayoutKind.FLAT, model_count=0)
+    ro = ModelRoot(id="r3", kind=RootKind.HF_CACHE, path=Path("/ro"),
+                   layout=LayoutKind.HF_HUB, read_only=True)
+    m1 = ModelEntry(org="acme", name="m", root_id="r1", layout=LayoutKind.FLAT,
+                    state=CacheState.COMPLETE, size_logical=10,
+                    quantizations=["A1", "B2", "C3", "D4", "E5"])
+    scan = CacheScan(models=[m1], roots=[root, empty, ro])
+    m = build(qapp, scan)
+    r1 = m.index_for_root("r1")
+    assert m.data(cell(r1, 3), DISPLAY) == "A1, B2, C3, +2"
+    assert m.data(cell(r1, 3), SORT_ROLE) == 1
+    assert m.data(cell(r1, 3), TOOLTIP) == "A1, B2, C3, D4, E5"
+    r2 = m.index_for_root("r2")
+    assert m.data(cell(r2, 1), DISPLAY) == ""
+    assert m.data(cell(r2, 2), DISPLAY) == ""
+    assert m.data(cell(r2, 3), DISPLAY) == ""
+    assert m.data(r2, CHECKSTATE) == Qt.CheckState.Unchecked
+    assert m.data(cell(r2, 2), TOOLTIP) is None
+    r3 = m.index_for_root("r3")
+    assert m.data(cell(r3, 4), DISPLAY) == "HF · RO"
+    assert "read-only" in (m.data(cell(r3, 4), TOOLTIP) or "")
+    assert "read-only" in (m.data(r3, TOOLTIP) or "")
+
+
+def test_root_tri_state_and_cross_root_independence(qapp, multi_root_scan):
+    scan, _roots = multi_root_scan
+    m = build(qapp, scan)
+    hf = _root_by_kind(scan, RootKind.HF_CACHE)
+    lm = _root_by_kind(scan, RootKind.LMSTUDIO)
+    hf_idx = m.index_for_root(hf.id)
+    lm_idx = m.index_for_root(lm.id)
+    hf_models = m.models_in_root(hf.id)
+    emitted: list[int] = []
+    m.dataChanged.connect(lambda top, bottom, roles=None: emitted.append(top.row()))
+    assert m.setData(hf_idx, Qt.CheckState.Checked, CHECKSTATE) is True
+    for mm in hf_models:
+        assert m.data(m.index_for_key(model_key(mm)), CHECKSTATE) == Qt.CheckState.Checked
+    assert len(m.checked_models()) == len(hf_models)
+    assert m.checked_models_by_root() == {hf.id: hf_models}
+    # every org under the checked root is Checked
+    for r in range(m.rowCount(hf_idx)):
+        assert m.data(m.index(r, 0, hf_idx), CHECKSTATE) == Qt.CheckState.Checked
+    # root row itself emitted dataChanged (column 0 check state)
+    assert 0 in emitted
+    # other root untouched
+    assert m.data(lm_idx, CHECKSTATE) == Qt.CheckState.Unchecked
+    assert all(x.root_id == hf.id for x in m.checked_models())
+    # unchecking one model of a multi-model org makes root + that org PartiallyChecked
+    target = next(x for x in hf_models if x.org == "unsloth")
+    t_idx = m.index_for_key(model_key(target))
+    assert m.setData(t_idx, Qt.CheckState.Unchecked, CHECKSTATE) is True
+    assert m.data(hf_idx, CHECKSTATE) == Qt.CheckState.PartiallyChecked
+    org_idx = t_idx.parent()
+    assert m.data(org_idx, CHECKSTATE) == Qt.CheckState.PartiallyChecked
+    # checking LM root leaves HF untouched; unchecking a root clears its models
+    assert m.setData(lm_idx, Qt.CheckState.Checked, CHECKSTATE) is True
+    assert m.data(hf_idx, CHECKSTATE) == Qt.CheckState.PartiallyChecked
+    assert set(m.checked_models_by_root()) == {hf.id, lm.id}
+    assert m.setData(hf_idx, Qt.CheckState.Unchecked, CHECKSTATE) is True
+    assert m.data(hf_idx, CHECKSTATE) == Qt.CheckState.Unchecked
+    assert all(x.root_id == lm.id for x in m.checked_models())
+    # PartiallyChecked is rejected on roots too
+    assert m.setData(lm_idx, Qt.CheckState.PartiallyChecked, CHECKSTATE) is False
+    assert m.data(lm_idx, CHECKSTATE) == Qt.CheckState.Checked
+
+
+def test_duplicate_repo_ids_two_roots_distinct_keys(qapp):
+    def mk_root(rid, kind, total):
+        return ModelRoot(id=rid, kind=kind, path=Path(f"/{rid}"), layout=LayoutKind.HF_HUB,
+                         model_count=1, total_unique_bytes=total, total_logical_bytes=total)
+
+    r1, r2 = mk_root("root-a", RootKind.HF_CACHE, 100), mk_root("root-b", RootKind.HF_CACHE_EXTERNAL, 200)
+    m1 = model("acme/same", root_id="root-a", size_logical=100, state=CacheState.COMPLETE)
+    m2 = model("acme/same", root_id="root-b", size_logical=200, state=CacheState.PARTIAL)
+    m = build(qapp, CacheScan(models=[m1, m2], roots=[r1, r2]))
+    assert model_key(m1) == ("root-a", "acme/same")
+    assert model_key(m2) == ("root-b", "acme/same")
+    a_idx = m.index_for_key(("root-a", "acme/same"))
+    b_idx = m.index_for_key(("root-b", "acme/same"))
+    assert a_idx.isValid() and b_idx.isValid() and a_idx != b_idx
+    assert m.node_for(a_idx).model is m1 and m.node_for(b_idx).model is m2
+    # legacy index_for_repo → first match across roots
+    assert m.node_for(m.index_for_repo("acme/same")).model is m1
+    # exact per-root check control
+    m.set_checked_keys([("root-b", "acme/same")])
+    assert m.checked_keys() == [("root-b", "acme/same")]
+    assert m.checked_models() == [m2]
+    assert m.data(m.index_for_root("root-a"), CHECKSTATE) == Qt.CheckState.Unchecked
+    assert m.data(m.index_for_root("root-b"), CHECKSTATE) == Qt.CheckState.Checked
+    # legacy set_checked matches the repo id across ALL roots
+    m.set_checked(["acme/same"])
+    assert m.checked_keys() == [("root-a", "acme/same"), ("root-b", "acme/same")]
+    # checks survive set_scan by (root_id, repo_id), even with root order flipped
+    m.set_checked_keys([("root-a", "acme/same")])
+    m1b = model("acme/same", root_id="root-a", size_logical=100, state=CacheState.COMPLETE)
+    m2b = model("acme/same", root_id="root-b", size_logical=200, state=CacheState.PARTIAL)
+    m.set_scan(CacheScan(models=[m2b, m1b], roots=[
+        mk_root("root-b", RootKind.HF_CACHE_EXTERNAL, 200),
+        mk_root("root-a", RootKind.HF_CACHE, 100),
+    ]))
+    assert m.root_ids() == ["root-b", "root-a"]
+    assert m.checked_keys() == [("root-a", "acme/same")]
+    assert m.checked_models() == [m1b]
+    assert m.data(m.index_for_root("root-b"), CHECKSTATE) == Qt.CheckState.Unchecked
+    assert m.data(m.index_for_root("root-a"), CHECKSTATE) == Qt.CheckState.Checked
+    # set_scan drops unknown keys silently
+    m.set_checked_keys([("root-a", "acme/same"), ("nope", "x/y")])
+    assert m.checked_keys() == [("root-a", "acme/same")]
+    # stats by root
+    st = m.stats()
+    assert st["checked_count"] == 1 and st["total_models"] == 2
+    assert st["checked_bytes"] == 100
+    assert st["by_root"] == {
+        "root-b": {"checked_count": 0, "total_models": 1,
+                   "checked_bytes": 0, "checked_exclusive_bytes": 0},
+        "root-a": {"checked_count": 1, "total_models": 1,
+                   "checked_bytes": 100, "checked_exclusive_bytes": 100},
+    }
+
+
+def test_folder_model_files_detail_group(qapp, multi_root_scan):
+    scan, _roots = multi_root_scan
+    m = build(qapp, scan)
+    lm = _root_by_kind(scan, RootKind.LMSTUDIO)
+    idx = m.index_for_key((lm.id, "lmstudio-community/Qwen3-8B-GGUF"))
+    assert idx.isValid()
+    model_node = m.node_for(idx)
+    assert model_node.model.layout is LayoutKind.PUBLISHER_MODEL
+    groups = [m.node_for(m.index(r, 0, idx)) for r in range(m.rowCount(idx))]
+    assert groups and isinstance(groups[0], DetailNode)
+    assert groups[0].group_kind == "files"
+    assert groups[0].title == "Files"
+    assert "file(s) in" in (m.data(m.index(0, 0, idx), TOOLTIP) or "")
+    kids = [m.node_for(m.index(r, 0, m.index(0, 0, idx))) for r in range(m.rowCount(m.index(0, 0, idx)))]
+    assert all(isinstance(k, FileNode) for k in kids)
+    rels = [k.entry.rel_path for k in kids]
+    assert rels == sorted(rels)
+    assert "Qwen3-8B-Q4_K_M.gguf" in rels
+    # HF-layout models keep Snapshot groups (no Files group)
+    hf = _root_by_kind(scan, RootKind.HF_CACHE)
+    hf_idx = m.index_for_key((hf.id, "unsloth/bge-small-en-v1.5"))
+    kinds = [m.node_for(m.index(r, 0, hf_idx)).group_kind for r in range(m.rowCount(hf_idx))]
+    assert kinds and kinds[0] == "snapshot" and "files" not in kinds
+    # folder model col 4 display carries the chain summary (real files → Real file)
+    assert "REAL FILE" in m.data(cell(idx, 4), DISPLAY).upper()
+
+
+def test_chain_summary_helper(qapp):
+    def f(rel, status, hops=0):
+        return FileEntry(
+            rel_path=rel,
+            chain=SymlinkChain(
+                start=Path(f"/m/{rel}"),
+                hops=[SymlinkHop(path=Path(f"/m/{rel}"), raw_target="x") for _ in range(hops)],
+                final_target=Path("/m/final"), final_exists=status is not LinkStatus.BROKEN,
+                status=status,
+            ),
+            size=1,
+        )
+
+    mk = lambda files: ModelEntry(org="o", name="m", files=files, layout=LayoutKind.FLAT)
+    assert chain_summary([mk([])]) is None
+    assert chain_summary([mk([f("a", LinkStatus.REAL)])]) == "Real file"
+    assert chain_summary([mk([f("a", LinkStatus.REAL), f("b", LinkStatus.SYMLINK, 1)])]) == "1-hop"
+    assert chain_summary([mk([f("a", LinkStatus.CASCADED, 2)])]) == "Cascaded (2-hop)"
+    assert chain_summary([mk([f("a", LinkStatus.CASCADED, 2), f("b", LinkStatus.CASCADED, 3)])]) == "Cascaded (3-hop)"
+    assert chain_summary([mk([f("a", LinkStatus.BROKEN, 1), f("b", LinkStatus.CASCADED, 2)])]) == "Broken"
+    assert chain_summary([mk([f("a", LinkStatus.LOOP, 2)])]) == "Loop"
+    assert chain_summary([mk([f("a", LinkStatus.DENIED, 1)])]) == "Denied"
+
+
+def test_proxy_root_filter_and_search(qapp, multi_root_scan):
+    scan, _roots = multi_root_scan
+    m = build(qapp, scan)
+    proxy = CacheFilterProxy()
+    proxy.setSourceModel(m)
+    lm = _root_by_kind(scan, RootKind.LMSTUDIO)
+    hf = _root_by_kind(scan, RootKind.HF_CACHE)
+    # no filter: all 5 roots
+    assert proxy.rowCount(QModelIndex()) == 5
+    # root filter: only the matching root subtree
+    proxy.set_root_filter(lm.id)
+    assert proxy.root_filter == lm.id
+    rows = walk(proxy)
+    roots_visible = [n for _, n, _ in rows if isinstance(n, RootNode)]
+    assert len(roots_visible) == 1 and roots_visible[0].root.id == lm.id
+    models_visible = {n.model.repo_id for _, n, _ in rows if isinstance(n, ModelNode)}
+    assert models_visible == {"lmstudio-community/Qwen3-8B-GGUF", "lmstudio-community/Half-GGUF"}
+    # clearing the root filter restores everything
+    proxy.set_root_filter(None)
+    assert proxy.rowCount(QModelIndex()) == 5
+    assert len([n for _, n, _ in walk(proxy) if isinstance(n, ModelNode)]) == len(scan.models)
+    # empty root hidden in filter mode
+    proxy.set_root_filter("no-such-root")
+    assert proxy.rowCount(QModelIndex()) == 0
+    proxy.set_root_filter(None)
+    # search text matches root display name / kind value / path
+    proxy.set_search_text("lmstudio")
+    rows = walk(proxy)
+    roots_visible = [n for _, n, _ in rows if isinstance(n, RootNode)]
+    assert [r.root.id for r in roots_visible] == [lm.id]
+    models_visible = {n.model.repo_id for _, n, _ in rows if isinstance(n, ModelNode)}
+    assert models_visible == {"lmstudio-community/Qwen3-8B-GGUF", "lmstudio-community/Half-GGUF"}
+    # root search by display name / kind value / path fragment (synthetic roots,
+    # so the sandbox tmp path cannot pollute the match)
+    syn_roots = [
+        ModelRoot(id="s-hf", kind=RootKind.HF_CACHE, path=Path("/srv/hf"),
+                  layout=LayoutKind.HF_HUB, model_count=1, total_unique_bytes=1),
+        ModelRoot(id="s-un", kind=RootKind.UNSLOTH, path=Path("/srv/studio"),
+                  layout=LayoutKind.FLAT, model_count=1, total_unique_bytes=1),
+        ModelRoot(id="s-lm", kind=RootKind.LMSTUDIO, path=Path("/srv/lm"),
+                  layout=LayoutKind.PUBLISHER_MODEL, model_count=1, total_unique_bytes=1),
+    ]
+    syn_models = [
+        ModelEntry(org="o", name=n, repo_id=n, root_id=rid, layout=lk,
+                   state=CacheState.COMPLETE, size_logical=1)
+        for rid, n, lk in (("s-hf", "hf-m", LayoutKind.HF_HUB),
+                           ("s-un", "un-m", LayoutKind.FLAT),
+                           ("s-lm", "lm-m", LayoutKind.PUBLISHER_MODEL))
+    ]
+    m2 = build(qapp, CacheScan(models=syn_models, roots=syn_roots))
+    p2 = CacheFilterProxy()
+    p2.setSourceModel(m2)
+    p2.set_search_text("unsloth")   # kind value + display name
+    assert [n.root.id for _, n, _ in walk(p2) if isinstance(n, RootNode)] == ["s-un"]
+    p2.set_search_text("LM Studio")  # display name
+    assert [n.root.id for _, n, _ in walk(p2) if isinstance(n, RootNode)] == ["s-lm"]
+    p2.set_search_text("/srv/hf")    # path fragment
+    assert [n.root.id for _, n, _ in walk(p2) if isinstance(n, RootNode)] == ["s-hf"]
+    # model-level search still works (Q8_0 quants/files)
+    proxy.set_search_text("Q8_0")
+    models_visible = {n.model.repo_id for _, n, _ in walk(proxy) if isinstance(n, ModelNode)}
+    assert "unsloth/Qwen4-35B-A3B-GGUF" in models_visible
+    assert "nokeepai/Qwen4-35B-A3B-Unbound-GGUF" in models_visible
+    assert "lmstudio-community/Qwen3-8B-GGUF" not in models_visible
+    # search + root filter compose (AND)
+    proxy.set_root_filter(hf.id)
+    proxy.set_search_text("Q8_0")
+    models_visible = {n.model.repo_id for _, n, _ in walk(proxy) if isinstance(n, ModelNode)}
+    assert models_visible == {
+        "unsloth/Qwen4-35B-A3B-GGUF", "nokeepai/Qwen4-35B-A3B-Unbound-GGUF",
+    }
+    proxy.set_root_filter(lm.id)
+    assert walk(proxy) == []   # LM Studio has no Q8_0 match → AND gives nothing
+    # state hide-mode still applies with root filter
+    proxy.set_search_text("")
+    proxy.set_hide_filtered(True)
+    proxy.set_state_filter({CacheState.PARTIAL})
+    models_visible = {n.model.repo_id for _, n, _ in walk(proxy) if isinstance(n, ModelNode)}
+    assert models_visible == {"lmstudio-community/Half-GGUF"}
+    proxy.set_hide_filtered(False)
+    proxy.set_state_filter(set())
+    proxy.set_root_filter(None)
+    assert len([n for _, n, _ in walk(proxy) if isinstance(n, ModelNode)]) == len(scan.models)
+
+
+def test_proxy_root_sorting(qapp):
+    def root(rid, kind, total, state_models):
+        return ModelRoot(id=rid, kind=kind, path=Path(f"/{rid}"), layout=LayoutKind.FLAT,
+                         model_count=len(state_models), total_unique_bytes=total,
+                         total_logical_bytes=total)
+
+    def mod(rid, name, state, size):
+        return ModelEntry(org="", name=name, repo_id=name, root_id=rid, layout=LayoutKind.FLAT,
+                          state=state, size_logical=size)
+
+    roots = [
+        root("r-models", RootKind.MODELS_FOLDER, 50, ["m"]),
+        root("r-ext", RootKind.HF_CACHE_EXTERNAL, 400, ["e"]),
+        root("r-lm", RootKind.LMSTUDIO, 100, ["l1", "l2"]),
+        root("r-hf", RootKind.HF_CACHE, 300, ["h"]),
+        root("r-unsloth", RootKind.UNSLOTH, 200, ["u"]),
+    ]
+    models = [
+        mod("r-models", "m", CacheState.COMPLETE, 50),
+        mod("r-ext", "e", CacheState.ABORTED, 400),
+        mod("r-lm", "l1", CacheState.PARTIAL, 60),
+        mod("r-lm", "l2", CacheState.COMPLETE, 40),
+        mod("r-hf", "h", CacheState.PARTIAL, 300),
+        mod("r-unsloth", "u", CacheState.UNKNOWN, 200),
+    ]
+    m = build(qapp, CacheScan(models=models, roots=roots))
+    proxy = CacheFilterProxy()
+    proxy.setSourceModel(m)
+
+    def top_ids():
+        return [proxy.data(proxy.index(r, 0, QModelIndex()), ROOT_ID_ROLE)
+                for r in range(proxy.rowCount(QModelIndex()))]
+
+    # name/string sort → kind order: HF, UNSLOTH, LMSTUDIO, HF_CACHE_EXTERNAL, MODELS_FOLDER
+    proxy.sort(0, Qt.SortOrder.AscendingOrder)
+    assert top_ids() == ["r-hf", "r-unsloth", "r-lm", "r-ext", "r-models"]
+    # size sort → numeric total_unique_bytes
+    proxy.sort(2, Qt.SortOrder.AscendingOrder)
+    assert top_ids() == ["r-models", "r-lm", "r-unsloth", "r-hf", "r-ext"]
+    proxy.sort(2, Qt.SortOrder.DescendingOrder)
+    assert top_ids() == ["r-ext", "r-hf", "r-unsloth", "r-lm", "r-models"]
+    # state sort → aggregate severity (COMPLETE < UNKNOWN < PARTIAL < ABORTED);
+    # r-hf and r-lm tie at PARTIAL (same key → either order is valid)
+    proxy.sort(1, Qt.SortOrder.AscendingOrder)
+    ids = top_ids()
+    assert ids[0] == "r-models" and ids[1] == "r-unsloth" and ids[4] == "r-ext"
+    assert set(ids[2:4]) == {"r-hf", "r-lm"}
+
+
+def test_model_tester_multi_root(qapp, multi_root_scan):
+    scan, _roots = multi_root_scan
+    m = build(qapp, scan)
+    run_tester_clean(m)
+
+
+def test_model_tester_legacy_single_root(qapp, two_org_scan):
+    m = build(qapp, two_org_scan)
+    run_tester_clean(m)

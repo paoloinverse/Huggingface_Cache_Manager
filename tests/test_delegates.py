@@ -19,8 +19,11 @@ from hf_analyst.models import (
     CacheScan,
     CacheState,
     FileEntry,
+    LayoutKind,
     LinkStatus,
     ModelEntry,
+    ModelRoot,
+    RootKind,
     StorageTier,
     SymlinkChain,
     SymlinkHop,
@@ -34,6 +37,7 @@ from hf_analyst.ui.delegates import (
     GREEN,
     GREY,
     ORANGE,
+    PURPLE,
     RED,
     QuantDelegate,
     SizeDelegate,
@@ -281,17 +285,20 @@ def test_badge_selection_background_first(qapp, painted):
 
 def test_badge_org_row_uses_worst_state(qapp, painted):
     model, _ = painted
-    root_org = model.index(0, 0, QModelIndex())   # org "acme": has ABORTED child
-    idx = col(root_org, 1)
-    img = paint(StateBadgeDelegate(), idx)
-    assert painted_pixels(img) > 0
-    # acme contains aborted-other → worst-state red must appear somewhere
-    want = QColor(RED).name().upper()
-    found = any(
-        img.pixelColor(x, y).name().upper() == want
-        for y in range(10, 50) for x in range(100, 300)
-    )
-    assert found
+    model_idx = find_node(model, repo_id="acme/aborted-other")
+    org_idx = model_idx.parent()          # OrgNode "acme" (SP-13 root level above)
+    root_idx = org_idx.parent()           # synthesised legacy RootNode
+    assert org_idx.isValid() and root_idx.isValid()
+    for row_idx in (org_idx, root_idx):
+        img = paint(StateBadgeDelegate(), col(row_idx, 1))
+        assert painted_pixels(img) > 0
+        # acme contains aborted-other → worst-state red must appear somewhere
+        want = QColor(RED).name().upper()
+        found = any(
+            img.pixelColor(x, y).name().upper() == want
+            for y in range(10, 50) for x in range(100, 300)
+        )
+        assert found
 
 
 def test_badge_needs_no_widget_and_survives_odd_rows(qapp, painted):
@@ -451,3 +458,194 @@ def test_quant_file_row_and_empty(qapp, painted):
     plain = find_node(model, repo_id="acme/partial-cold")
     img2 = paint(QuantDelegate(), col(plain, 3))     # single BF16 chip, bold primary
     assert painted_pixels(img2) > 0
+
+
+# --------------------------------------------------------------------------- #
+# SP-13 — root rows & folder-layout models
+# --------------------------------------------------------------------------- #
+@pytest.fixture
+def multi_root_model(qapp):
+    """5 roots (HF, Unsloth RO, LM Studio, external HF, empty models folder)."""
+    roots = [
+        ModelRoot(id="r-hf", kind=RootKind.HF_CACHE, path=Path("/hub"),
+                  layout=LayoutKind.HF_HUB, model_count=1,
+                  total_unique_bytes=3 * 1024**3, total_logical_bytes=3 * 1024**3),
+        ModelRoot(id="r-un", kind=RootKind.UNSLOTH, path=Path("/unsloth"),
+                  layout=LayoutKind.FLAT, model_count=1,
+                  total_unique_bytes=2 * 1024**2, total_logical_bytes=2 * 1024**2,
+                  read_only=True),
+        ModelRoot(id="r-lm", kind=RootKind.LMSTUDIO, path=Path("/lm"),
+                  layout=LayoutKind.PUBLISHER_MODEL, model_count=1,
+                  total_unique_bytes=1024**2, total_logical_bytes=1024**2),
+        ModelRoot(id="r-ext", kind=RootKind.HF_CACHE_EXTERNAL, path=Path("/ext"),
+                  layout=LayoutKind.HF_HUB, model_count=1,
+                  total_unique_bytes=512, total_logical_bytes=512),
+        ModelRoot(id="r-empty", kind=RootKind.MODELS_FOLDER, path=Path("/models"),
+                  layout=LayoutKind.FLAT, model_count=0),
+    ]
+    hf = ModelEntry(org="acme", name="hf-model", state=CacheState.COMPLETE,
+                    storage_tier=StorageTier.HOT, size_logical=3 * 1024**3,
+                    quantizations=["Q8_0", "Q4_K_M", "BF16", "FP16"],
+                    primary_quant="Q8_0", root_id="r-hf", layout=LayoutKind.HF_HUB)
+    un = ModelEntry(org="", name="flat-model", repo_id="flat-model",
+                    state=CacheState.PARTIAL, storage_tier=StorageTier.COLD,
+                    size_logical=2 * 1024**2, quantizations=["Q4_K_M"],
+                    root_id="r-un", layout=LayoutKind.FLAT)
+    lm = ModelEntry(org="lmstudio-community", name="lm-model",
+                    state=CacheState.COMPLETE, storage_tier=StorageTier.OTHER,
+                    size_logical=1024**2, quantizations=["Q8_0"],
+                    external_symlink=True, real_path=Path("/mnt/cold/lm-model"),
+                    root_id="r-lm", layout=LayoutKind.PUBLISHER_MODEL)
+    lm.files = [_chain_file("w.gguf", LinkStatus.CASCADED, hops=2)]
+    ext = ModelEntry(org="acme", name="ext-model", state=CacheState.ABORTED,
+                     storage_tier=StorageTier.UNKNOWN, size_logical=512,
+                     root_id="r-ext", layout=LayoutKind.HF_HUB)
+    model = CacheTreeModel()
+    model.set_scan(CacheScan(models=[hf, un, lm, ext], roots=roots))
+    return model
+
+
+def test_palette_sp13_constants():
+    assert dg.PURPLE == "#9B59B6"
+    assert dg.KIND_COLORS[RootKind.HF_CACHE] == BLUE
+    assert dg.KIND_COLORS[RootKind.HF_CACHE_EXTERNAL] == CYAN
+    assert dg.KIND_COLORS[RootKind.UNSLOTH] == ORANGE
+    assert dg.KIND_COLORS[RootKind.LMSTUDIO] == PURPLE
+    assert dg.KIND_COLORS[RootKind.MODELS_FOLDER] == "#7F8C8D"
+    assert dg.KIND_COLORS["lmstudio"] == PURPLE          # value-string lookups too
+    assert dg.KIND_LABELS["hf_cache"] == "HF"
+    assert dg.KIND_LABELS["hf_cache_external"] == "HF ext"
+    assert dg.KIND_LABELS["unsloth"] == "Unsloth"
+    assert dg.KIND_LABELS["lmstudio"] == "LM Studio"
+    assert dg.KIND_LABELS["models_folder"] == "Models"
+    assert dg.kind_color(RootKind.LMSTUDIO) == PURPLE
+    assert dg.kind_color("unsloth") == ORANGE
+    assert dg.kind_color(None) == GREY
+    assert dg.kind_label(RootKind.HF_CACHE) == "HF"
+    assert dg.kind_label("weird-kind") == "weird-kind"
+
+
+@pytest.mark.parametrize("root_id", ["r-hf", "r-un", "r-lm", "r-ext", "r-empty"])
+def test_root_paint_smoke_all_kinds(qapp, multi_root_model, root_id):
+    idx = multi_root_model.index_for_root(root_id)
+    assert idx.isValid()
+    for delegate, colno in ((StateBadgeDelegate(), 1), (SizeDelegate(), 2),
+                            (QuantDelegate(), 3), (StorageDelegate(), 4)):
+        img = paint(delegate, col(idx, colno))
+        assert isinstance(img, QImage)
+    assert painted_pixels(paint(StateBadgeDelegate(), col(idx, 1))) > 0
+    assert painted_pixels(paint(QuantDelegate(), col(idx, 3))) > 0
+    assert painted_pixels(paint(StorageDelegate(), col(idx, 4))) > 0
+
+
+def test_root_badge_worst_state_and_empty_dash(qapp, multi_root_model):
+    lm = multi_root_model.index_for_root("r-lm")     # all COMPLETE
+    img = paint(StateBadgeDelegate(), col(lm, 1))
+    want = QColor(GREEN).name().upper()
+    assert any(img.pixelColor(x, y).name().upper() == want
+               for y in range(10, 50) for x in range(100, 300))
+    un = multi_root_model.index_for_root("r-un")     # PARTIAL child → amber
+    img = paint(StateBadgeDelegate(), col(un, 1))
+    want = QColor(AMBER).name().upper()
+    assert any(img.pixelColor(x, y).name().upper() == want
+               for y in range(10, 50) for x in range(100, 300))
+    ext = multi_root_model.index_for_root("r-ext")   # ABORTED child → red
+    img = paint(StateBadgeDelegate(), col(ext, 1))
+    want = QColor(RED).name().upper()
+    assert any(img.pixelColor(x, y).name().upper() == want
+               for y in range(10, 50) for x in range(100, 300))
+    # empty root → muted em-dash: something painted, no state-coloured pill
+    empty = multi_root_model.index_for_root("r-empty")
+    img = paint(StateBadgeDelegate(), col(empty, 1))
+    assert painted_pixels(img) > 0
+    cols = {img.pixelColor(x, y).name().upper()
+            for y in range(0, 60, 2) for x in range(0, 400, 2)}
+    for state_col in (GREEN, AMBER, RED, BLUE):
+        assert QColor(state_col).name().upper() not in cols
+
+
+def test_root_size_delegate_two_lines(qapp, multi_root_model):
+    lm = multi_root_model.index_for_root("r-lm")
+    d = SizeDelegate()
+    img = paint(d, col(lm, 2))
+    assert painted_pixels(img) > 0
+    opt = QStyleOptionViewItem()
+    opt.rect = QRect(0, 0, 400, 60)
+    f = QFont()
+    f.setPixelSize(12)
+    opt.font = f
+    hint = d.sizeHint(opt, col(lm, 2))
+    assert hint.height() >= 2 * dg._font_metrics(opt).height()
+    lines = dg.root_size_lines(multi_root_model.node_for(lm))
+    assert lines == [format_bytes(1024**2), "1 model(s)"]
+    assert dg.root_size_lines(None) == []
+    # empty root: helper returns no lines → base paint (no raise)
+    empty = multi_root_model.index_for_root("r-empty")
+    assert dg.root_size_lines(multi_root_model.node_for(empty)) == []
+    assert isinstance(paint(d, col(empty, 2)), QImage)
+
+
+def test_root_quant_chips_and_empty_dash(qapp, multi_root_model):
+    hf = multi_root_model.index_for_root("r-hf")     # 4 quants → 3 chips + "+1"
+    img = paint(QuantDelegate(), col(hf, 3))
+    assert painted_pixels(img) > 0
+    grey = QColor(GREY).name().upper()               # outlined chips are grey
+    assert any(img.pixelColor(x, y).name().upper() == grey
+               for y in range(15, 45) for x in range(0, 399))
+    empty = multi_root_model.index_for_root("r-empty")
+    img2 = paint(QuantDelegate(), col(empty, 3))
+    assert painted_pixels(img2) > 0                  # muted em-dash
+    assert QuantDelegate._root_chips("Q8_0, BF16, +2") == [
+        ("Q8_0", False), ("BF16", False), ("+2", False)]
+    assert QuantDelegate._root_chips("Q8_0") == [("Q8_0", False)]
+    assert QuantDelegate._root_chips("") == []
+    assert QuantDelegate._root_chips(None) == []
+
+
+def test_root_storage_kind_chips_ro_and_layout(qapp, multi_root_model):
+    def img_for(root_id):
+        return paint(StorageDelegate(),
+                     col(multi_root_model.index_for_root(root_id), 4))
+
+    for root_id, colour in (("r-hf", BLUE), ("r-lm", PURPLE),
+                            ("r-ext", CYAN), ("r-empty", GREY)):
+        img = img_for(root_id)
+        assert painted_pixels(img) > 0
+        want = QColor(colour).name().upper()
+        assert any(img.pixelColor(x, y).name().upper() == want
+                   for y in range(10, 50) for x in range(0, 399)), root_id
+    # read-only Unsloth root: orange kind chip + cyan RO chip
+    img = img_for("r-un")
+    for colour in (ORANGE, CYAN):
+        want = QColor(colour).name().upper()
+        assert any(img.pixelColor(x, y).name().upper() == want
+                   for y in range(10, 50) for x in range(0, 399)), colour
+
+
+def test_folder_model_storage_chain_summary_and_symlinked(qapp, multi_root_model):
+    lm_model = multi_root_model.index_for_key(("r-lm", "lmstudio-community/lm-model"))
+    assert lm_model.isValid()
+    img = paint(StorageDelegate(), col(lm_model, 4))
+    assert painted_pixels(img) > 0
+    # tier OTHER pill (grey), cascaded chain marker (orange), SYMLINKED chip (cyan)
+    for colour in (GREY, ORANGE, CYAN):
+        want = QColor(colour).name().upper()
+        assert any(img.pixelColor(x, y).name().upper() == want
+                   for y in range(10, 50) for x in range(0, 399)), colour
+    # HF model unchanged: tier pill only (HOT orange), no chain marker
+    hf_model = multi_root_model.index_for_key(("r-hf", "acme/hf-model"))
+    img2 = paint(StorageDelegate(), col(hf_model, 4))
+    want = QColor(ORANGE).name().upper()
+    assert any(img2.pixelColor(x, y).name().upper() == want
+               for y in range(10, 50) for x in range(0, 200))
+
+
+def test_root_delegates_noop_on_invalid_and_detail_rows(qapp, multi_root_model):
+    invalid = QModelIndex()
+    lm_model = multi_root_model.index_for_key(("r-lm", "lmstudio-community/lm-model"))
+    files_group = multi_root_model.index(0, 0, lm_model)
+    assert multi_root_model.node_for(files_group) is not None
+    for d in (StateBadgeDelegate(), StorageDelegate(), SizeDelegate(), QuantDelegate()):
+        paint(d, invalid)
+        for c in range(6):
+            assert isinstance(paint(d, col(files_group, c)), QImage)

@@ -6,7 +6,7 @@
 | **Milestones** | M11 |
 | **Depends on** | SP-12 (and SP-05 tree/delegates contracts) |
 | **Blocks** | SP-14, SP-15 |
-| **Status** | 📋 Planned |
+| **Status** | ✅ Done (2026-12-17) — see tracking.md LOG |
 
 ## Goal
 Make the tree view show **one collapsible root node per cache tree** (Hugging Face cache, Unsloth Studio, LM Studio, external HF cache, models folder) with the same expand/collapse, scroll, tri-state selection and detail hierarchy as the existing single HF tree. Every model — HF-hub or folder layout — is selectable/checkable for operations. Pure model + proxy + delegates: no filesystem IO, no widgets.

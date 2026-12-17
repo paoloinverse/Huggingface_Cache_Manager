@@ -7,10 +7,15 @@ without a widget (offscreen tests).
 
 Column mapping (see :mod:`hf_analyst.ui.tree_model` for the data contract):
 
-- :class:`StateBadgeDelegate` — column 1: rounded state pill (white text, 14 px).
-- :class:`StorageDelegate`    — column 4: tier pill + hop label / SYMLINKED chip.
-- :class:`SizeDelegate`       — column 2: size line + muted ``shared …`` second line.
-- :class:`QuantDelegate`      — column 3: up to 3 quant chips + ``+N``, primary bold.
+- :class:`StateBadgeDelegate` — column 1: rounded state pill (white text, 14 px);
+  org/root rows show the worst descendant state; empty root/org → muted dash.
+- :class:`StorageDelegate`    — column 4: tier pill + hop label / SYMLINKED chip;
+  root rows paint the kind chip (+ ``RO`` / layout chips); folder-layout models
+  add the chain summary (SP-13).
+- :class:`SizeDelegate`       — column 2: size line + muted ``shared …`` second line;
+  root rows: ``total_unique_bytes`` + muted ``N model(s)``.
+- :class:`QuantDelegate`      — column 3: up to 3 quant chips + ``+N``, primary bold;
+  root rows parse the DisplayRole summary, empty → muted dash.
 
 The ``SYMLINKED`` chip's tooltip (req. 10) is served by the model's
 ``ToolTipRole`` — ``QStyleOptionViewItem`` has no toolTip field to set from a
@@ -24,13 +29,16 @@ from PySide6.QtCore import QRect, QSize, Qt
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen
 from PySide6.QtWidgets import QStyle, QStyledItemDelegate, QStyleOptionViewItem
 
-from ..models import CacheState, FileEntry, LinkStatus, ModelEntry, StorageTier
+from ..models import CacheState, FileEntry, LayoutKind, LinkStatus, ModelEntry, RootKind, StorageTier
 from ..scanner import format_bytes
 from .tree_model import (
+    DetailNode,
     FileNode,
     ModelNode,
     Node,
     OrgNode,
+    RootNode,
+    chain_summary,
     state_label,
     state_severity,
 )
@@ -38,7 +46,8 @@ from .tree_model import (
 logger = logging.getLogger(__name__)
 
 __all__ = [
-    "GREEN", "AMBER", "RED", "BLUE", "ORANGE", "CYAN", "GREY",
+    "GREEN", "AMBER", "RED", "BLUE", "ORANGE", "CYAN", "GREY", "PURPLE",
+    "KIND_COLORS", "KIND_LABELS", "kind_color", "kind_label",
     "state_color", "state_glyph", "tier_color", "status_color", "chain_color",
     "size_lines", "quant_chips",
     "StateBadgeDelegate", "StorageDelegate", "SizeDelegate", "QuantDelegate",
@@ -54,6 +63,67 @@ BLUE = "#3498DB"    # 1-hop links, cold storage accent
 ORANGE = "#E67E22"  # cascaded (2+ hop) links, hot storage accent
 CYAN = "#1ABC9C"    # external symlink / drive chip
 GREY = "#7F8C8D"    # neutral: OTHER tier, real files, unknown state (extra constant)
+PURPLE = "#9B59B6"  # LM Studio root kind (SP-13 req. 9)
+
+
+class _KindDict(dict):
+    """dict whose lookups accept ``RootKind`` members and value strings alike
+    (str-Enum members hash by name, not value — SP-05 note)."""
+
+    @staticmethod
+    def _norm(key):
+        v = getattr(key, "value", key)
+        return str(v).lower() if isinstance(v, str) else v
+
+    def __missing__(self, key):
+        norm = self._norm(key)
+        for k, v in self.items():
+            if self._norm(k) == norm:
+                return v
+        raise KeyError(key)
+
+    def __contains__(self, key) -> bool:
+        try:
+            self[key]
+            return True
+        except KeyError:
+            return False
+
+    def get(self, key, default=None):
+        try:
+            return self[key]
+        except KeyError:
+            return default
+
+
+KIND_COLORS = _KindDict({
+    RootKind.HF_CACHE: BLUE,
+    RootKind.HF_CACHE_EXTERNAL: CYAN,
+    RootKind.UNSLOTH: ORANGE,
+    RootKind.LMSTUDIO: PURPLE,
+    RootKind.MODELS_FOLDER: "#7F8C8D",
+})
+KIND_LABELS = _KindDict({
+    "hf_cache": "HF",
+    "hf_cache_external": "HF ext",
+    "unsloth": "Unsloth",
+    "lmstudio": "LM Studio",
+    "models_folder": "Models",
+})
+
+
+def kind_color(kind) -> str:
+    """Hex colour for a :class:`RootKind` (unknown/None degrade to ``GREY``)."""
+    return KIND_COLORS.get(kind, GREY)
+
+
+def kind_label(kind) -> str:
+    """Short chip label for a :class:`RootKind` (``HF``, ``LM Studio``, …)."""
+    got = KIND_LABELS.get(kind)
+    if got:
+        return got
+    raw = _enum_value(kind)
+    return str(raw) if raw else "?"
 
 # Keyed by enum *value* strings so raw text works too.
 _STATE_COLORS = {"complete": GREEN, "partial": AMBER, "aborted": RED, "unknown": GREY}
@@ -186,13 +256,35 @@ def _entry_of(index):
     return None
 
 
+def _descendant_models(node: Node) -> list[ModelEntry]:
+    """Model entries beneath an org/root node (depth-first, tree order)."""
+    out: list[ModelEntry] = []
+    for c in getattr(node, "children", ()) or ():
+        if isinstance(c, ModelNode):
+            out.append(c.model)
+        elif isinstance(c, (OrgNode, RootNode)):
+            out.extend(_descendant_models(c))
+    return out
+
+
+def root_size_lines(node: RootNode | None) -> list[str]:
+    """SP-13 req. 11 — ``[format_bytes(total_unique_bytes), "N model(s)"]``."""
+    if not isinstance(node, RootNode):
+        return []
+    models = _descendant_models(node)
+    if not models:
+        return []
+    total = int(getattr(node.root, "total_unique_bytes", 0) or 0)
+    return [format_bytes(total), f"{len(models)} model(s)"]
+
+
 def _resolve_state(index) -> CacheState | str | None:
-    """Row state: model's own; org's worst child; else parsed display text; else None."""
+    """Row state: model's own; org/root's worst child; else parsed display text; else None."""
     node = _node_of(index)
     if isinstance(node, ModelNode):
         return node.model.state
-    if isinstance(node, OrgNode):
-        models = [c.model for c in node.children if isinstance(c, ModelNode)]
+    if isinstance(node, (OrgNode, RootNode)):
+        models = _descendant_models(node)
         if not models:
             return None
         return max(models, key=lambda m: state_severity(m.state)).state
@@ -301,15 +393,32 @@ class StateBadgeDelegate(QStyledItemDelegate, _ChipMixin):
     """Rounded state pill in the row's state colour with white text.
 
     ``Complete``/``Partial``/``Aborted``/``Unknown`` at a 14 px font; honours
-    ``option.rect`` and paints the selection background first.  Rows without a
-    resolvable state get a grey ``?`` pill (req. 13 — never raises).
+    ``option.rect`` and paints the selection background first.  Org/root rows
+    paint their worst-descendant state pill; a root/org with no models gets a
+    muted ``—`` (no pill, SP-13 req. 10).  Rows without a resolvable state get
+    a grey ``?`` pill (req. 13 — never raises).
     """
 
     def paint(self, painter: QPainter, option: QStyleOptionViewItem, index) -> None:
         if index.column() != 1:
             super().paint(painter, option, index)
             return
+        node = _node_of(index)
+        if isinstance(node, (DetailNode, FileNode)):
+            super().paint(painter, option, index)
+            return
         opt = self._prepare(option, index)
+        if isinstance(node, (OrgNode, RootNode)) and not _descendant_models(node):
+            # no models → muted em-dash, no pill (SP-13 req. 10); drawn as a
+            # geometric line so it never depends on installed fonts
+            painter.save()
+            painter.setClipRect(opt.rect)
+            self._fill_selection(painter, opt)
+            cx = opt.rect.left() + opt.rect.width() // 2
+            cy = opt.rect.top() + opt.rect.height() // 2
+            painter.fillRect(QRect(cx - 7, cy - 2, 14, 4), QColor(GREY))
+            painter.restore()
+            return
         state = _resolve_state(index)
         colour = state_color(state)
         label = state_label(state) if state is not None else (
@@ -354,14 +463,35 @@ class StorageDelegate(QStyledItemDelegate, _ChipMixin):
     ``SYMLINKED`` chip for externally-symlinked models; file rows instead get a
     coloured dot + the :attr:`SymlinkChain.label` hop text in the status colour
     (1-hop blue, cascaded orange, broken/loop/denied red, real grey).
+
+    SP-13: root rows paint the kind chip (``KIND_COLORS``), a cyan ``RO`` chip
+    when read-only and a small grey layout chip (``HF hub`` / ``models``) when
+    there is room; folder-layout models paint tier pill + chain summary +
+    ``SYMLINKED``; HF models are unchanged.
     """
+
+    def _chain_marker(self, painter: QPainter, opt: QStyleOptionViewItem, x: int,
+                      label: str, colour: str, font: QFont) -> int:
+        """Dot + coloured label; returns the next x position."""
+        cy = opt.rect.top() + opt.rect.height() // 2
+        self._dot(painter, x, cy, colour)
+        fm = QFontMetrics(font)
+        avail = max(0, opt.rect.right() - x - 12)
+        tw = min(fm.horizontalAdvance(label), avail)
+        painter.save()
+        painter.setPen(QColor(colour))
+        painter.setFont(font)
+        text_rect = QRect(x + 12, opt.rect.top(), avail, opt.rect.height())
+        painter.drawText(text_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, label)
+        painter.restore()
+        return x + 12 + tw + 6
 
     def paint(self, painter: QPainter, option: QStyleOptionViewItem, index) -> None:
         if index.column() != 4:
             super().paint(painter, option, index)
             return
         node = _node_of(index)
-        if not isinstance(node, (ModelNode, FileNode)):
+        if not isinstance(node, (RootNode, ModelNode, FileNode)):
             super().paint(painter, option, index)
             return
         opt = self._prepare(option, index)
@@ -373,16 +503,34 @@ class StorageDelegate(QStyledItemDelegate, _ChipMixin):
         bold.setBold(True)
         x = opt.rect.left() + 4
         cy = opt.rect.top() + opt.rect.height() // 2
-        if isinstance(node, ModelNode):
+        if isinstance(node, RootNode):
+            r = node.root
+            rect = QRect(x, opt.rect.top(), max(1, opt.rect.right() - x), opt.rect.height())
+            w = self._pill(painter, rect, kind_label(r.kind), kind_color(r.kind), font=bold)
+            x += w + 6
+            if getattr(r, "read_only", False):
+                rect = QRect(x, opt.rect.top(), max(1, opt.rect.right() - x), opt.rect.height())
+                w = self._pill(painter, rect, "RO", CYAN, font=bold)
+                x += w + 6
+            layout_txt = "HF hub" if str(_enum_value(getattr(r, "layout", None)) or "") == LayoutKind.HF_HUB.value else "models"
+            fm = QFontMetrics(plain)
+            if x + fm.horizontalAdvance(layout_txt) + 18 <= opt.rect.right():
+                rect = QRect(x, opt.rect.top(), max(1, opt.rect.right() - x), opt.rect.height())
+                self._pill(painter, rect, layout_txt, GREY, font=plain, outline=True)
+        elif isinstance(node, ModelNode):
             m = node.model
             tier_label = (_enum_value(m.storage_tier) or "unknown").upper()
             # NB: _pill caps its width at rect.width() → keep the cap positive.
             rect = QRect(x, opt.rect.top(), max(1, opt.rect.right() - x), opt.rect.height())
             w = self._pill(painter, rect, tier_label, tier_color(m.storage_tier), font=bold)
             x += w + 6
+            if str(_enum_value(getattr(m, "layout", LayoutKind.HF_HUB)) or "") != LayoutKind.HF_HUB.value:
+                summary = chain_summary([m])
+                if summary and x + 24 < opt.rect.right():
+                    x = self._chain_marker(painter, opt, x, summary, chain_color(summary), plain)
             if m.external_symlink:  # cyan chip; tooltip text lives on ToolTipRole (module doc)
                 rect = QRect(x, opt.rect.top(), max(1, opt.rect.right() - x), opt.rect.height())
-                w = self._pill(painter, rect, "SYMLINKED", CYAN, font=bold)
+                self._pill(painter, rect, "SYMLINKED", CYAN, font=bold)
         else:  # FileNode — chain dot + hop label
             entry = node.entry
             chain = entry.chain
@@ -411,15 +559,20 @@ class SizeDelegate(QStyledItemDelegate, _ChipMixin):
     """Two-line size cell: ``format_bytes`` line + muted ``shared …`` line when > 0.
 
     ``sizeHint`` always reserves **two** lines so rows keep a stable height even
-    without a shared part (req. 11).
+    without a shared part (req. 11).  Root rows (SP-13 req. 11): line 1 is
+    ``format_bytes(total_unique_bytes)``, line 2 is a muted ``N model(s)``.
     """
 
     def paint(self, painter: QPainter, option: QStyleOptionViewItem, index) -> None:
         if index.column() != 2:
             super().paint(painter, option, index)
             return
-        entry = _entry_of(index)
-        lines = size_lines(entry)
+        node = _node_of(index)
+        if isinstance(node, RootNode):
+            lines = root_size_lines(node)
+        else:
+            entry = _entry_of(index)
+            lines = size_lines(entry)
         if not lines:
             super().paint(painter, option, index)
             return
@@ -450,8 +603,12 @@ class SizeDelegate(QStyledItemDelegate, _ChipMixin):
             return QColor("#000000")
 
     def sizeHint(self, option: QStyleOptionViewItem, index) -> QSize:
-        entry = _entry_of(index)
-        lines = size_lines(entry) or ["888.8 TiB", "shared 888.8 TiB"]
+        node = _node_of(index)
+        if isinstance(node, RootNode):
+            lines = root_size_lines(node) or ["888.8 TiB", "888 model(s)"]
+        else:
+            entry = _entry_of(index)
+            lines = size_lines(entry) or ["888.8 TiB", "shared 888.8 TiB"]
         fm = _font_metrics(option)
         widest = max(fm.horizontalAdvance(t) for t in lines)
         return self._hint(option, index, width=widest + 10, lines=2)  # req. 11: two lines
@@ -463,7 +620,27 @@ class SizeDelegate(QStyledItemDelegate, _ChipMixin):
 class QuantDelegate(QStyledItemDelegate, _ChipMixin):
     """Outlined quant chips — up to three plus a ``+N`` overflow chip; the
     primary quantisation is drawn **bold**.
+
+    Root rows (SP-13 req. 12) parse the ``DisplayRole`` summary (e.g.
+    ``"Q8_0, BF16, +2"``) into chips; no quants → muted ``—``.
     """
+
+    @staticmethod
+    def _root_chips(text) -> list[tuple[str, bool]]:
+        if not text:
+            return []
+        tokens = [t.strip() for t in str(text).split(",") if t.strip()]
+        if not tokens:
+            return []
+        overflow = None
+        if tokens and tokens[-1].startswith("+") and tokens[-1][1:].isdigit():
+            overflow = tokens.pop()
+        chips = [(t, False) for t in tokens[:3]]
+        if len(tokens) > 3:
+            chips.append((f"+{len(tokens) - 3}", False))
+        elif overflow:
+            chips.append((overflow, False))
+        return chips
 
     def paint(self, painter: QPainter, option: QStyleOptionViewItem, index) -> None:
         if index.column() != 3:
@@ -471,7 +648,20 @@ class QuantDelegate(QStyledItemDelegate, _ChipMixin):
             return
         node = _node_of(index)
         entry = _entry_of(index)
-        if isinstance(node, ModelNode):
+        if isinstance(node, RootNode):
+            text = index.data(Qt.ItemDataRole.DisplayRole)
+            chips = self._root_chips(text)
+            if not chips:  # empty root → muted em-dash (SP-13 req. 12)
+                opt = self._prepare(option, index)
+                painter.save()
+                painter.setClipRect(opt.rect)
+                self._fill_selection(painter, opt)
+                cx = opt.rect.left() + opt.rect.width() // 2
+                cy = opt.rect.top() + opt.rect.height() // 2
+                painter.fillRect(QRect(cx - 7, cy - 2, 14, 4), QColor(GREY))
+                painter.restore()
+                return
+        elif isinstance(node, ModelNode):
             chips = quant_chips(node.model.quantizations, node.model.primary_quant)
         elif isinstance(entry, FileEntry) and entry.quant:
             chips = [(str(entry.quant), True)]
