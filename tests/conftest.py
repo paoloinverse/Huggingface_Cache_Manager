@@ -430,3 +430,175 @@ def generic_models(tmp_path: Path) -> Path:
     (pub / "model-Q8_0.gguf").write_bytes(b"p" * 80)
     os.symlink(shared, pub / "shared.bin")
     return root
+
+
+# --------------------------------------------------------------------------- #
+# SP-15 — multi-root synthetic home (discovery → scan → tree → operations)
+# --------------------------------------------------------------------------- #
+@dataclass
+class MultiRootHome:
+    """A synthetic home exercising every cache-tree kind + edge-case roots."""
+
+    home: Path
+    env: dict[str, str]
+    config: object                       # hf_analyst.config.Config
+    hf_root: Path                        # primary HF cache (shared-blob layout)
+    unsloth_root: Path                   # ~/.unsloth/studio/models
+    lmstudio_root: Path                  # ~/.lmstudio/models
+    external_hf_root: Path               # user extra root (hf_cache_external)
+    generic_root: Path                   # user extra root (models_folder)
+    missing_root: Path                   # user extra root that does not exist
+    nested_root: Path                    # user extra root nested in generic_root
+    hf_tree: CacheTree                   # 2 shared-blob models + 1 partial
+    external_tree: CacheTree
+    lm_complete: Path
+    lm_partial: Path
+    org_model: Path                      # unsloth org/model
+    flat_model: Path                     # unsloth flat model
+    g_flat: Path                         # generic flat model
+    g_pub: Path                          # generic publisher model
+
+
+def build_multi_root_home(base: Path) -> MultiRootHome:
+    """Build the SP-15 multi-root fixture under ``base`` (tiny files only).
+
+    Layout (SP-15 req. 8):
+
+    * primary HF cache (``<home>/.cache/huggingface/hub``): two shared-blob
+      models sharing one blob (``acme/shared-alpha``, ``acme/shared-beta``) and
+      one PARTIAL model (``acme/partial-model`` with an ``.incomplete`` blob +
+      lock) for the redownload path;
+    * external HF cache (``<base>/external_drive/hub``): 1 model, user root;
+    * Unsloth models folder (``<home>/.unsloth/studio/models``): ``org/model``
+      with config.json + gguf and a flat model;
+    * LM Studio folder (``<home>/.lmstudio/models``): a complete
+      ``publisher/model`` (gguf + model.yaml + config.json) and a partial one
+      (``*.incomplete``);
+    * generic models folder (``<base>/generic_models``): flat + publisher model;
+    * a missing user root, a duplicate user root (same path as the external HF
+      cache) and a nested user root (inside the generic folder).
+    """
+    from hf_analyst.config import Config
+
+    base = Path(base)
+    home = base / "home"
+    home.mkdir(parents=True, exist_ok=True)
+
+    # -- primary HF cache: shared-blob layout --------------------------------- #
+    hf_root = home / ".cache" / "huggingface" / "hub"
+    hf_root.mkdir(parents=True)
+    (hf_root / "CACHEDIR.TAG").write_text(
+        "Signature: 8a477f597d28d172789f06886806bc55\n"
+    )
+    shared_bytes = b"MULTI-ROOT-SHARED-BLOB-" * 40
+    alpha = build_model(
+        hf_root, "acme", "shared-alpha",
+        {
+            "config.json": b'{"torch_dtype": "float16"}',
+            "model.safetensors": shared_bytes,
+            "tokenizer.json": b'{"version": "1.0"}',
+        },
+        layout="shared",
+    )
+    beta = build_model(
+        hf_root, "acme", "shared-beta",
+        {
+            "config.json": b'{"torch_dtype": "float16"}',
+            "model.safetensors": shared_bytes,
+        },
+        layout="shared",
+    )
+    partial = build_model(
+        hf_root, "acme", "partial-model",
+        {
+            "config.json": b'{"torch_dtype": "float16"}',
+            "model.safetensors": b"partial-complete-weights" * 4,
+        },
+    )
+    inc_sha = sha256_of(b"never-finished-download")
+    (partial.path / "blobs" / f"{inc_sha}.incomplete").write_bytes(b"partial")
+    lock_dir = hf_root / ".locks" / partial.dirname
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    (lock_dir / f"{inc_sha}.lock").write_text("")
+    hf_tree = CacheTree(hf_root, [alpha, beta, partial])
+
+    # -- external HF cache (user root) ---------------------------------------- #
+    external_hf_root = base / "external_drive" / "hub"
+    external_hf_root.mkdir(parents=True)
+    ext_model = build_model(
+        external_hf_root, "acme", "external-model",
+        {
+            "config.json": b'{"torch_dtype": "float16"}',
+            "model.safetensors": b"external-weights" * 12,
+        },
+        layout="shared",
+    )
+    external_tree = CacheTree(external_hf_root, [ext_model])
+
+    # -- Unsloth Studio models folder (auto-detected) ------------------------- #
+    unsloth_root = home / ".unsloth" / "studio" / "models"
+    org_model = unsloth_root / "unsloth" / "Llama-3.2-3B-Instruct"
+    org_model.mkdir(parents=True)
+    (org_model / "Llama-3.2-3B-Q4_K_M.gguf").write_bytes(b"u" * 240)
+    (org_model / "config.json").write_text(
+        '{"torch_dtype": "bfloat16"}', encoding="utf-8"
+    )
+    flat_model = unsloth_root / "Llama-3.2-1B-Instruct"
+    flat_model.mkdir(parents=True)
+    (flat_model / "model.safetensors").write_bytes(b"s" * 160)
+    (flat_model / "config.json").write_text(
+        '{"torch_dtype": "bfloat16"}', encoding="utf-8"
+    )
+
+    # -- LM Studio models folder (auto-detected) ------------------------------ #
+    lmstudio_root = home / ".lmstudio" / "models"
+    lm_complete = lmstudio_root / "lmstudio-community" / "Qwen3-8B-GGUF"
+    lm_complete.mkdir(parents=True)
+    (lm_complete / "Qwen3-8B-Q4_K_M.gguf").write_bytes(b"q" * 128)
+    (lm_complete / "model.yaml").write_text("quantization: Q4_K_M\n", encoding="utf-8")
+    (lm_complete / "config.json").write_text(
+        '{"torch_dtype": "bfloat16"}', encoding="utf-8"
+    )
+    lm_partial = lmstudio_root / "lmstudio-community" / "Half-GGUF"
+    lm_partial.mkdir(parents=True)
+    (lm_partial / "Half-Q4_K_S.gguf").write_bytes(b"h" * 40)
+    (lm_partial / "Half-Q4_K_S.gguf.incomplete").write_bytes(b"partial")
+
+    # -- generic models folder (user root): flat + publisher ------------------ #
+    generic_root = base / "generic_models"
+    g_flat = generic_root / "flat-model"
+    g_flat.mkdir(parents=True)
+    (g_flat / "weights-Q8_0.gguf").write_bytes(b"f" * 100)
+    g_pub = generic_root / "acme" / "pub-model"
+    g_pub.mkdir(parents=True)
+    (g_pub / "model-Q8_0.gguf").write_bytes(b"p" * 80)
+
+    # -- edge-case user roots: missing, duplicate path, nested --------------- #
+    missing_root = base / "missing_models"
+    nested_root = generic_root / "acme"
+
+    config = Config()
+    config.extra_roots = [
+        {"kind": "hf_cache_external", "path": str(external_hf_root)},
+        {"kind": "models_folder", "path": str(generic_root)},
+        {"kind": "models_folder", "path": str(missing_root)},
+        {"kind": "models_folder", "path": str(external_hf_root)},  # duplicate path
+        {"kind": "models_folder", "path": str(nested_root)},       # nested root
+    ]
+    env = {"HOME": str(home)}
+    return MultiRootHome(
+        home=home, env=env, config=config,
+        hf_root=hf_root, unsloth_root=unsloth_root, lmstudio_root=lmstudio_root,
+        external_hf_root=external_hf_root, generic_root=generic_root,
+        missing_root=missing_root, nested_root=nested_root,
+        hf_tree=hf_tree, external_tree=external_tree,
+        lm_complete=lm_complete, lm_partial=lm_partial,
+        org_model=org_model, flat_model=flat_model,
+        g_flat=g_flat, g_pub=g_pub,
+    )
+
+
+@pytest.fixture
+def multi_root_home(tmp_path: Path) -> MultiRootHome:
+    """SP-15 synthetic home with all five cache-tree kinds + edge-case roots."""
+    return build_multi_root_home(tmp_path / "multi")

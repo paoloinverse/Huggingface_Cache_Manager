@@ -3,6 +3,8 @@
 Source of truth for requirements: `../hugging_face_cache_analyst_master_plan.md` (workspace root).
 This folder splits that plan into 11 individually pursuable work packages (SP-00 … SP-10) plus the multi-cache-tree extension (SP-11 … SP-15, added after v0.1.0 testing).
 
+**Status (v0.2 release):** SP-00 … SP-15 all ✅ done — M1 … M13 complete; multi-tree support shipped in v0.2.0. See the `STATE:` lines at the tail of `../tracking.md`.
+
 ## How to pursue a subplan
 
 1. Read this file, then the subplan file, then the **tail** of `../tracking.md` (`tail -60 ../tracking.md`) — the last `STATE:` line is the current project state.
@@ -32,24 +34,24 @@ Wave 6                     └────► SP-13 ──► SP-14
 Wave 7                                      └────► SP-15
 ```
 
-| SP | Title | Wave | Milestones | Depends on |
-|---|---|---|---|---|
-| SP-00 | Project scaffolding & test harness | 1 | — | — |
-| SP-01 | Config & data model | 1 | M5 (config half) | SP-00 |
-| SP-02 | Cache discovery & mount detection | 1 | M1 | SP-01 |
-| SP-03 | Symlink tracer & shared-blob reference map | 1 | M2 | SP-02 |
-| SP-04 | State classifier, quant parser, size accounting | 1 | M3 | SP-03 |
-| SP-05 | Tree model & delegates | 2 | M4 | SP-04 |
-| SP-06 | Main window & dialogs | 2 | M5 | SP-05 |
-| SP-07 | Worker infrastructure | 3 | — | SP-06 |
-| SP-08 | Move engine (Prune & Move / Move & Symlink) | 3 | M6 | SP-07 |
-| SP-09 | Delete engine & redownload | 3 | M7, M8 | SP-08 |
-| SP-10 | Installer, README, end-to-end validation | 4 | M9 | SP-09 |
-| SP-11 | Multi-root data model, config schema & cache-tree discovery | 5 | M10 | SP-04, SP-10 |
-| SP-12 | Folder layout scanners & multi-root scan orchestrator | 5 | M10 | SP-11 |
-| SP-13 | Multi-root tree model, proxy & delegates | 6 | M11 | SP-12 |
-| SP-14 | Main window multi-tree UI, dynamic tree controls & per-root operations | 6 | M12 | SP-13, SP-08, SP-09 |
-| SP-15 | CLI, documentation & multi-tree end-to-end validation | 7 | M13 | SP-14 |
+| SP | Title | Wave | Milestones | Depends on | Status |
+|---|---|---|---|---|---|
+| SP-00 | Project scaffolding & test harness | 1 | — | — | ✅ |
+| SP-01 | Config & data model | 1 | M5 (config half) | SP-00 | ✅ |
+| SP-02 | Cache discovery & mount detection | 1 | M1 | SP-01 | ✅ |
+| SP-03 | Symlink tracer & shared-blob reference map | 1 | M2 | SP-02 | ✅ |
+| SP-04 | State classifier, quant parser, size accounting | 1 | M3 | SP-03 | ✅ |
+| SP-05 | Tree model & delegates | 2 | M4 | SP-04 | ✅ |
+| SP-06 | Main window & dialogs | 2 | M5 | SP-05 | ✅ |
+| SP-07 | Worker infrastructure | 3 | — | SP-06 | ✅ |
+| SP-08 | Move engine (Prune & Move / Move & Symlink) | 3 | M6 | SP-07 | ✅ |
+| SP-09 | Delete engine & redownload | 3 | M7, M8 | SP-08 | ✅ |
+| SP-10 | Installer, README, end-to-end validation | 4 | M9 | SP-09 | ✅ |
+| SP-11 | Multi-root data model, config schema & cache-tree discovery | 5 | M10 | SP-04, SP-10 | ✅ |
+| SP-12 | Folder layout scanners & multi-root scan orchestrator | 5 | M10 | SP-11 | ✅ |
+| SP-13 | Multi-root tree model, proxy & delegates | 6 | M11 | SP-12 | ✅ |
+| SP-14 | Main window multi-tree UI, dynamic tree controls & per-root operations | 6 | M12 | SP-13, SP-08, SP-09 | ✅ |
+| SP-15 | CLI, documentation & multi-tree end-to-end validation | 7 | M13 | SP-14 | ✅ |
 
 ## Shared contracts (do not change without an ADL entry)
 
@@ -114,6 +116,7 @@ discover_roots(config=None, env=None, *, home=None, mounts=None) -> list[ModelRo
 detect_layout(path) -> LayoutKind
 root_id_for(kind, path) -> str
 normalize_root_path(value) -> Path
+add_user_roots(roots, specs, *, source="cli", mounts=None, home=None) -> list[ModelRoot]  # SP-15
 root_for_model(scan, model) -> ModelRoot | None
 models_in_root(scan, root_id) -> list[ModelEntry]
 scan_models_folder(root_path, *, root_id="", kind=..., config=None, mounts=None) -> CacheScan
@@ -122,6 +125,10 @@ scan_roots(roots=None, *, config=None, mounts=None, progress=None, cancel=None) 
 # and fills one ModelRoot entry in scan.roots.
 # config.py additions (SP-11): unsloth_models_path, lmstudio_models_path,
 # extra_roots: list[dict], auto_roots: bool, disabled_root_ids: list[str]
+# main.py (SP-15): --scan-only multi-root JSON; --root KIND:PATH (repeatable, run-only,
+# source="cli"); --no-auto-roots; --cache legacy single-root; --self-test logs roots=N;
+# MainWindow(config, *, config_path=None, parent=None, run_roots=None) scans run_roots
+# instead of discovery (CLI overrides never written to the config file).
 ```
 
 ## Empirical facts about the target cache layout (measured 2026-12-16)

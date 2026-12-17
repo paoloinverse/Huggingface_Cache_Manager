@@ -27,7 +27,7 @@ def test_core_imports_headless():
         env={**os.environ, "PYTHONPATH": str(PROJECT_ROOT / "src")},
     )
     assert out.returncode == 0, out.stderr
-    assert out.stdout.strip() == "0.1.0"
+    assert out.stdout.strip() == "0.2.0"
 
 
 def test_no_qt_import_outside_ui():

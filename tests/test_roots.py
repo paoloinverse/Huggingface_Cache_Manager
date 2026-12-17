@@ -727,3 +727,51 @@ def test_live_discover_roots_with_real_env_and_stable_ids():
     assert [r.id for r in first] == [r.id for r in second]
     # no exceptions and unique ids on the real machine
     assert len({r.id for r in first}) == len(first)
+
+
+# --------------------------------------------------------------------------- #
+# SP-15 — add_user_roots (CLI --root specs)
+# --------------------------------------------------------------------------- #
+def test_add_user_roots_normalises_dedupes_and_tags_source(tmp_path):
+    from hf_analyst.roots import add_user_roots
+
+    hf_dir = make_hub(tmp_path / "huggingface" / "hub")
+    folder = tmpdirs = tmp_path / "models"
+    tmpdirs.mkdir()
+    roots = [make_root(RootKind.HF_CACHE, tmp_path / "hub", label="HF", source="default")]
+
+    out = add_user_roots(
+        roots,
+        [("models_folder", str(folder)), ("hf_cache_external", str(hf_dir.parent))],
+        source="cli",
+    )
+    assert out is roots
+    assert [r.kind for r in roots] == [
+        RootKind.HF_CACHE, RootKind.MODELS_FOLDER, RootKind.HF_CACHE_EXTERNAL,
+    ]
+    folder_root, hf_ext = roots[1], roots[2]
+    assert folder_root.source == "cli" and folder_root.user_defined is True
+    # .../huggingface normalises to .../huggingface/hub for an HF-kind root
+    assert Path(hf_ext.path) == hf_dir
+    assert hf_ext.layout is LayoutKind.HF_HUB
+
+    # a spec duplicating an existing root's path is skipped; kept root notes it
+    again = add_user_roots(roots, [("models_folder", str(folder))], source="cli")
+    assert again is roots and len(roots) == 3
+    assert any("also detected as models_folder (cli)" in w for w in folder_root.warnings)
+
+
+def test_add_user_roots_nested_annotation_and_bad_specs(tmp_path):
+    from hf_analyst.roots import add_user_roots
+
+    outer = tmp_path / "outer"
+    (outer / "inner").mkdir(parents=True)
+    roots = [make_root(RootKind.MODELS_FOLDER, outer, label="Outer", source="user")]
+    add_user_roots(
+        roots,
+        [("models_folder", str(outer / "inner")), ("not-a-kind", "/x"), ("models_folder", "")],
+        source="cli",
+    )
+    assert len(roots) == 2
+    assert any("nested inside" in w for w in roots[1].warnings)
+    assert any("has a root nested inside it" in w for w in roots[0].warnings)

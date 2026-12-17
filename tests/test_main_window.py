@@ -1602,3 +1602,37 @@ def test_live_cache_readonly_smoke(qapp, real_cache, tmp_path):
         assert sorted(p.name for p in real_cache.iterdir()) == before
     finally:
         w.close()
+
+
+# --------------------------------------------------------------------------- #
+# SP-15 — run-only roots (CLI overrides) are scanned but never persisted
+# --------------------------------------------------------------------------- #
+def test_run_roots_override_discovery_and_are_not_persisted(qapp, tmp_path,
+                                                            classic_cache,
+                                                            lmstudio_models):
+    from hf_analyst.models import RootKind
+    from hf_analyst.roots import make_root
+
+    roots = [
+        make_root(RootKind.HF_CACHE, classic_cache.root, label="HF", source="cli",
+                  user_defined=True),
+        make_root(RootKind.LMSTUDIO, lmstudio_models, label="LM Studio", source="cli",
+                  user_defined=True),
+    ]
+    cfg = Config()
+    cfg_path = tmp_path / "config.json"
+    w = MainWindow(cfg, config_path=cfg_path, run_roots=roots)
+    try:
+        scan = w._do_scan()
+        assert [r.id for r in scan.roots] == [r.id for r in roots]
+        assert {m.repo_id for m in scan.models} >= {
+            "acme/tiny-bert", "acme/tiny-gpt", "lmstudio-community/Qwen3-8B-GGUF",
+        }
+        # the config object was never touched by the run-only roots
+        assert cfg.extra_roots == [] and cfg.cache_root_override is None
+        assert w.config.extra_roots == []
+    finally:
+        w.close()
+    saved = json.loads(cfg_path.read_text())
+    assert saved["extra_roots"] == []
+    assert saved["cache_root_override"] is None

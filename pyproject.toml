@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hf-cache-analyst"
-version = "0.1.0"
+version = "0.2.0"
 description = "Inspect, visualize and safely manage Hugging Face Hub caches (PySide6 desktop app)"
 readme = "README.md"
 requires-python = ">=3.12"

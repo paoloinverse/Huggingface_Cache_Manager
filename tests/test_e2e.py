@@ -488,3 +488,625 @@ def test_install_script_syntax_and_dry_run(tmp_path):
                    "Icon=drive-harddisk", "Terminal=false",
                    "Categories=Utility;FileTools;"):
         assert needle in text
+
+
+# --------------------------------------------------------------------------- #
+# SP-15 — multi-root end-to-end lifecycle (discover → scan → tree → ops)
+# --------------------------------------------------------------------------- #
+from hf_analyst.models import CacheScan, Cancelled, LayoutKind, RootKind  # noqa: E402
+from hf_analyst.multiscan import scan_roots  # noqa: E402
+from hf_analyst.roots import discover_roots  # noqa: E402
+
+
+def _discover_and_scan(mr, cfg=None, mounts=None):
+    from hf_analyst.multiscan import scan_roots
+    from hf_analyst.roots import discover_roots
+
+    cfg = cfg if cfg is not None else mr.config
+    mounts = mounts if mounts is not None else MountTable()
+    roots = discover_roots(cfg, env=mr.env, home=mr.home, mounts=mounts)
+    scan = scan_roots(roots, config=cfg, mounts=mounts)
+    return roots, scan
+
+
+def _walk_proxy(proxy, model, parent=None):
+    from PySide6.QtCore import QModelIndex
+
+    parent = parent if parent is not None else QModelIndex()
+    out = []
+    for r in range(proxy.rowCount(parent)):
+        idx = proxy.index(r, 0, parent)
+        node = model.node_for(proxy.mapToSource(idx))
+        if node is not None:
+            out.append(node)
+        out.extend(_walk_proxy(proxy, model, idx))
+    return out
+
+
+def _visible_models(proxy, model) -> set[str]:
+    from hf_analyst.ui.tree_model import ModelNode
+
+    return {n.model.repo_id for n in _walk_proxy(proxy, model)
+            if isinstance(n, ModelNode)}
+
+
+def stat_tree(root: Path) -> dict:
+    """Cheap metadata fingerprint of a tree (no file content is read)."""
+    out: dict[str, tuple] = {}
+    for p in sorted(root.rglob("*"), key=str):
+        st = os.lstat(p)
+        rel = str(p.relative_to(root))
+        if _stat_mod.S_ISLNK(st.st_mode):
+            out[rel] = ("link", os.readlink(p))
+        elif _stat_mod.S_ISDIR(st.st_mode):
+            out[rel] = ("dir",)
+        else:
+            out[rel] = ("file", st.st_size, st.st_mtime_ns)
+    return out
+
+
+def test_multi_root_discovery_scan_and_json_round_trip(multi_root_home):
+    """Req. 8 — discovery order/kinds/sources, merged scan, JSON round-trip."""
+    from hf_analyst.models import LayoutKind, RootKind
+    from hf_analyst.multiscan import scan_roots
+    from hf_analyst.roots import discover_roots
+
+    mr = multi_root_home
+    mounts = MountTable()
+    roots = discover_roots(mr.config, env=mr.env, home=mr.home, mounts=mounts)
+
+    assert [r.kind for r in roots] == [
+        RootKind.HF_CACHE, RootKind.UNSLOTH, RootKind.LMSTUDIO,
+        RootKind.HF_CACHE_EXTERNAL, RootKind.MODELS_FOLDER,
+        RootKind.MODELS_FOLDER, RootKind.MODELS_FOLDER,
+    ]
+    assert [r.source for r in roots] == [
+        "default", "default", "default", "user", "user", "user", "user",
+    ]
+    assert [Path(r.path) for r in roots] == [
+        mr.hf_root, mr.unsloth_root, mr.lmstudio_root, mr.external_hf_root,
+        mr.generic_root, mr.missing_root, mr.nested_root,
+    ]
+    # duplicate user root (same path as the external HF cache) was dropped and
+    # the kept root records it
+    ext = next(r for r in roots if r.kind is RootKind.HF_CACHE_EXTERNAL)
+    assert any("also detected as models_folder (user)" in w for w in ext.warnings)
+    assert sum(1 for r in roots if Path(r.path) == mr.external_hf_root) == 1
+    # nested root kept + flagged on both sides
+    nested = next(r for r in roots if Path(r.path) == mr.nested_root)
+    generic = next(r for r in roots if Path(r.path) == mr.generic_root)
+    assert any("nested inside" in w for w in nested.warnings)
+    assert any("has a root nested inside it" in w for w in generic.warnings)
+    # missing user root kept with a problem
+    missing = next(r for r in roots if Path(r.path) == mr.missing_root)
+    assert missing.exists is False
+    assert any("does not exist" in p for p in missing.problems)
+
+    scan = scan_roots(roots, config=mr.config, mounts=mounts)
+    # per-root totals: HF 3 (2 shared + 1 partial), Unsloth 2, LM Studio 2,
+    # external HF 1, generic 2, missing 0, nested 0 (duplicate model deduped)
+    assert [r.model_count for r in scan.roots] == [3, 2, 2, 1, 2, 0, 0]
+    assert len(scan.models) == 10
+    assert scan.total_logical_bytes == sum(m.size_logical for m in scan.models)
+    assert scan.total_unique_bytes == sum(r.total_unique_bytes for r in scan.roots)
+    by_repo = {m.repo_id: m for m in scan.models}
+    assert by_repo["acme/partial-model"].state is CacheState.PARTIAL
+    assert by_repo["lmstudio-community/Half-GGUF"].state is CacheState.PARTIAL
+    assert by_repo["acme/shared-alpha"].size_shared > 0
+    # the nested root's model was dropped as a duplicate of the generic root's
+    assert any("duplicate model pub-model" in w for w in nested.warnings)
+    # every model is tagged with its root identity and layout
+    for m in scan.models:
+        assert m.root_id and m.root_kind is not None
+        assert m.layout in (LayoutKind.HF_HUB, LayoutKind.FLAT, LayoutKind.PUBLISHER_MODEL)
+    hf_models = [m for m in scan.models if m.root_kind is RootKind.HF_CACHE]
+    assert all(m.layout is LayoutKind.HF_HUB for m in hf_models)
+    hf_root_ids = {r.id for r in scan.roots if r.is_hf_layout}
+    assert hf_root_ids and all(b.root_id in hf_root_ids for b in scan.hub_blobs)
+    assert any(b.root_id == scan.roots[0].id for b in scan.hub_blobs)
+
+    # JSON round-trip keeps roots, tags and totals
+    text = scan.to_json()
+    data = json.loads(text)
+    assert len(data["roots"]) == 7
+    assert all("root_id" in m and "root_kind" in m and "layout" in m
+               for m in data["models"])
+    assert all("root_id" in b for b in data["hub_blobs"])
+    back = CacheScan.from_json(text)
+    assert [r.id for r in back.roots] == [r.id for r in scan.roots]
+    assert [r.kind for r in back.roots] == [r.kind for r in scan.roots]
+    assert [(m.repo_id, m.root_id, m.root_kind, m.layout, m.state)
+            for m in back.models] == [
+        (m.repo_id, m.root_id, m.root_kind, m.layout, m.state)
+        for m in scan.models
+    ]
+    assert back.total_unique_bytes == scan.total_unique_bytes
+    assert back.total_logical_bytes == scan.total_logical_bytes
+    assert [b.root_id for b in back.hub_blobs] == [b.root_id for b in scan.hub_blobs]
+
+
+def test_multi_root_tree_model_check_filter_search(qapp, multi_root_home):
+    """Req. 8 — one root row per tree, root check → all models, proxy filter/search."""
+    from PySide6.QtCore import Qt
+
+    from hf_analyst.models import RootKind
+    from hf_analyst.ui.tree_model import CacheFilterProxy, CacheTreeModel, RootNode
+
+    _roots, scan = _discover_and_scan(multi_root_home)
+    model = CacheTreeModel()
+    model.set_scan(scan)
+
+    assert len(model.root_nodes) == len(scan.roots) == 7
+    assert [n.root.id for n in model.root_nodes] == [r.id for r in scan.roots]
+
+    # check the LM Studio root row → all its models get checked, others untouched
+    lm = next(r for r in scan.roots if r.kind is RootKind.LMSTUDIO)
+    lm_idx = model.index_for_root(lm.id)
+    assert lm_idx.isValid()
+    assert model.setData(lm_idx, Qt.CheckState.Checked, Qt.ItemDataRole.CheckStateRole)
+    checked = model.checked_models_by_root()
+    assert set(checked) == {lm.id}
+    assert {m.repo_id for m in checked[lm.id]} == {
+        "lmstudio-community/Qwen3-8B-GGUF", "lmstudio-community/Half-GGUF",
+    }
+    # check the HF root row too → both roots grouped by root id
+    hf = next(r for r in scan.roots if r.kind is RootKind.HF_CACHE)
+    assert model.setData(model.index_for_root(hf.id), Qt.CheckState.Checked,
+                         Qt.ItemDataRole.CheckStateRole)
+    assert set(model.checked_models_by_root()) == {lm.id, hf.id}
+    assert len(model.checked_models_by_root()[hf.id]) == 3
+    model.clear_checks()
+
+    # proxy: root filter shows only that tree's models
+    proxy = CacheFilterProxy()
+    proxy.setSourceModel(model)
+    proxy.set_root_filter(lm.id)
+    rows = _walk_proxy(proxy, model)
+    visible_roots = [n for n in rows if isinstance(n, RootNode)]
+    assert [r.root.id for r in visible_roots] == [lm.id]
+    assert _visible_models(proxy, model) == {
+        "lmstudio-community/Qwen3-8B-GGUF", "lmstudio-community/Half-GGUF",
+    }
+    proxy.set_root_filter(None)
+    assert len([n for n in _walk_proxy(proxy, model) if isinstance(n, RootNode)]) == 7
+
+    # search: root-level "lmstudio" matches only the LM Studio tree
+    proxy.set_search_text("lmstudio")
+    assert [n.root.id for n in _walk_proxy(proxy, model) if isinstance(n, RootNode)] == [lm.id]
+    assert _visible_models(proxy, model) == {
+        "lmstudio-community/Qwen3-8B-GGUF", "lmstudio-community/Half-GGUF",
+    }
+    # model-level quant search across trees
+    proxy.set_search_text("Q8_0")
+    assert _visible_models(proxy, model) == {"flat-model", "acme/pub-model"}
+    proxy.set_search_text("")
+    proxy.set_root_filter(None)
+
+
+def test_multi_root_lifecycle_operations(multi_root_home, tmp_path):
+    """Req. 8 — delete / move / prune / rescan across roots, per SP-09/14 rules."""
+    from hf_analyst.models import RootKind
+    from hf_analyst.operations import (
+        execute_delete,
+        execute_move,
+        plan_delete,
+        preflight_move,
+    )
+
+    mr = multi_root_home
+    hot = tmp_path / "hot"
+    cold = tmp_path / "cold"
+    hot.mkdir()
+    cold.mkdir()
+    cfg = mr.config
+    cfg.hot_storage_path = str(hot)
+    cfg.cold_storage_path = str(cold)
+
+    _roots, scan = _discover_and_scan(mr, cfg=cfg)
+
+    def by_repo(sc, repo):
+        return next(m for m in sc.models if m.repo_id == repo)
+
+    # -- 1. delete the LM Studio partial model: measured bytes, others intact -- #
+    untouched = [mr.hf_root, mr.unsloth_root, mr.external_hf_root, mr.generic_root]
+    before = {str(p): hash_tree(p) for p in untouched}
+    lm_partial = by_repo(scan, "lmstudio-community/Half-GGUF")
+    lm_partial_dir = Path(lm_partial.path)
+    expected_freed = sum(
+        p.stat().st_size for p in lm_partial_dir.rglob("*")
+        if p.is_file() and not p.is_symlink()
+    )
+    plan = plan_delete([lm_partial], cache_root=mr.lmstudio_root)
+    result = execute_delete(plan, confirmed=True)
+    assert result.errors == []
+    assert result.freed_bytes == expected_freed
+    assert not lm_partial_dir.exists()
+    for p in untouched:
+        assert hash_tree(p) == before[str(p)], f"{p} must stay byte-identical"
+    # the complete LM Studio sibling survives for the prune-move below
+    assert (mr.lmstudio_root / "lmstudio-community" / "Qwen3-8B-GGUF").is_dir()
+
+    # -- 2. delete an HF model: shared blob kept, survivor COMPLETE ----------- #
+    beta = by_repo(scan, "acme/shared-beta")
+    plan = plan_delete([beta], cache_root=mr.hf_root)
+    kept = [Path(b) for b in plan.kept_shared_blobs]
+    assert kept, "the shared blob must be kept (refcount 2 → 1)"
+    result = execute_delete(plan, confirmed=True)
+    assert result.errors == []
+    assert not (mr.hf_root / "models--acme--shared-beta").exists()
+    for b in kept:
+        assert b.is_file()
+    _, scan2 = _discover_and_scan(mr, cfg=cfg)
+    alpha = by_repo(scan2, "acme/shared-alpha")
+    assert alpha.state is CacheState.COMPLETE, alpha.problems
+    assert alpha.size_shared == 0
+    assert "acme/shared-beta" not in {m.repo_id for m in scan2.models}
+
+    # -- 3. Move & Symlink an Unsloth model to COLD --------------------------- #
+    un_model = by_repo(scan2, "unsloth/Llama-3.2-3B-Instruct")
+    plan = preflight_move(un_model, cold, MoveStyle.SYMLINK, scan2, cfg)
+    result = execute_move(plan)
+    dest = Path(plan.dest_model_dir)
+    assert result.dest_model_dir == dest
+    assert dest == cold / "unsloth" / "Llama-3.2-3B-Instruct"
+    assert (dest / "config.json").is_file()
+    assert (dest / "Llama-3.2-3B-Q4_K_M.gguf").is_file()
+    # flattened: real files only, no symlinks inside the destination
+    assert all(not p.is_symlink() for p in dest.rglob("*"))
+    src_dir = mr.unsloth_root / "unsloth" / "Llama-3.2-3B-Instruct"
+    assert src_dir.is_symlink() and os.readlink(src_dir) == str(dest)
+
+    _, scan3 = _discover_and_scan(mr, cfg=cfg)
+    moved = by_repo(scan3, "unsloth/Llama-3.2-3B-Instruct")
+    assert moved.state is CacheState.COMPLETE, moved.problems
+    assert moved.storage_tier is StorageTier.COLD
+    assert moved.external_symlink is True
+    assert moved.root_kind is RootKind.UNSLOTH
+
+    # -- 4. Prune & Move the LM Studio complete model -------------------------- #
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    lm_model = by_repo(scan3, "lmstudio-community/Qwen3-8B-GGUF")
+    lm_dir = Path(lm_model.path)
+    plan = preflight_move(lm_model, archive, MoveStyle.PRUNE, scan3, cfg)
+    result = execute_move(plan)
+    prune_dest = Path(plan.dest_model_dir)
+    assert prune_dest == archive / "lmstudio-community" / "Qwen3-8B-GGUF"
+    assert not lm_dir.exists(), "Prune & Move detaches the model from the tree"
+    assert (prune_dest / "Qwen3-8B-Q4_K_M.gguf").is_file()
+    assert (prune_dest / "model.yaml").is_file()
+
+    # -- 5. final rescan: every remaining model reflects the operations -------- #
+    _, scan4 = _discover_and_scan(mr, cfg=cfg)
+    repos = {m.repo_id for m in scan4.models}
+    assert "lmstudio-community/Qwen3-8B-GGUF" not in repos
+    assert "lmstudio-community/Half-GGUF" not in repos
+    assert "acme/shared-beta" not in repos
+    assert {"acme/shared-alpha", "acme/partial-model", "acme/external-model",
+            "unsloth/Llama-3.2-3B-Instruct", "Llama-3.2-1B-Instruct",
+            "flat-model", "acme/pub-model"} <= repos
+    lm_root = next(r for r in scan4.roots if r.kind is RootKind.LMSTUDIO)
+    assert lm_root.model_count == 0
+
+
+def test_multi_root_redownload_only_hf_root_partial(multi_root_home, qapp, monkeypatch):
+    """Req. 8 — redownload only the HF-root PARTIAL model (download mocked)."""
+    import hf_analyst.operations as op_module
+    from hf_analyst.models import RootKind
+    from hf_analyst.ui.main_window import MainWindow
+
+    mr = multi_root_home
+    _roots, scan = _discover_and_scan(mr)
+
+    hf_partial = next(m for m in scan.models if m.repo_id == "acme/partial-model")
+    lm_partial = next(m for m in scan.models if m.repo_id == "lmstudio-community/Half-GGUF")
+    assert hf_partial.state is CacheState.PARTIAL
+    assert lm_partial.state is CacheState.PARTIAL
+
+    calls: list[dict] = []
+
+    def fake_snapshot_download(repo_id, *, cache_dir=None, revision=None, tqdm_class=None):
+        calls.append({"repo_id": repo_id, "cache_dir": cache_dir})
+        assert repo_id == "acme/partial-model", "only the HF-root partial is eligible"
+        model_dir = Path(cache_dir) / "models--acme--partial-model"
+        for p in (model_dir / "blobs").glob("*.incomplete"):
+            p.unlink()
+        lock_dir = Path(cache_dir) / ".locks" / "models--acme--partial-model"
+        if lock_dir.is_dir():
+            for p in lock_dir.glob("*.lock"):
+                p.unlink()
+
+    monkeypatch.setattr(op_module, "snapshot_download", fake_snapshot_download)
+
+    # MainWindow eligibility: HF-layout PARTIAL yes, LM Studio PARTIAL no
+    w = MainWindow(mr.config, config_path=tmp_path_config(mr), run_roots=_roots)
+    try:
+        w.apply_scan(scan)
+        assert w._redownload_eligible(hf_partial) is True
+        assert w._redownload_eligible(lm_partial) is False
+        w.source_model.set_checked([hf_partial.repo_id, lm_partial.repo_id])
+        assert w.act_redownload.isEnabled()      # the HF partial is eligible
+    finally:
+        w.close()
+
+    # direct engine call (mocked download) → rescan shows the model COMPLETE
+    res = op_module.redownload("acme/partial-model", mr.hf_root)
+    assert res.error is None
+    assert calls == [{"repo_id": "acme/partial-model", "cache_dir": str(mr.hf_root)}]
+    _, scan2 = _discover_and_scan(mr)
+    done = next(m for m in scan2.models if m.repo_id == "acme/partial-model")
+    assert done.state is CacheState.COMPLETE, done.problems
+    # the LM Studio partial was never touched and stays PARTIAL
+    lm_after = next(m for m in scan2.models
+                    if m.repo_id == "lmstudio-community/Half-GGUF")
+    assert lm_after.state is CacheState.PARTIAL
+    assert lm_after.root_kind is RootKind.LMSTUDIO
+
+
+def tmp_path_config(mr):
+    return mr.home.parent / "config.json"
+
+
+def test_multi_root_readonly_root_gating(qapp, multi_root_home):
+    """Req. 8 — a read-only tree disables move/delete for its models only."""
+    from hf_analyst.models import RootKind
+    from hf_analyst.ui.main_window import MainWindow
+
+    mr = multi_root_home
+    ro_table = MountTable(entries=[MountInfo(
+        device="/dev/sdz1", mountpoint=mr.external_hf_root, fstype="ext4",
+        options=("ro",), read_only=True,
+    )])
+    roots, scan = _discover_and_scan(mr, mounts=ro_table)
+    ext_root = next(r for r in scan.roots if r.kind is RootKind.HF_CACHE_EXTERNAL)
+    assert ext_root.read_only is True
+    assert next(r for r in scan.roots if r.kind is RootKind.HF_CACHE).read_only is False
+
+    w = MainWindow(mr.config, config_path=tmp_path_config(mr), run_roots=roots)
+    try:
+        w.apply_scan(scan)
+        w.source_model.set_checked(["acme/external-model"])
+        assert w.checked_models()
+        assert not w.act_move_hot.isEnabled()
+        assert not w.act_move_cold.isEnabled()
+        assert not w.act_delete.isEnabled()
+        assert not w.act_redownload.isEnabled()
+        assert "read-only" in w.statusBar().currentMessage().lower()
+        # a model on a writable tree is still actionable
+        w.source_model.set_checked(["acme/shared-alpha"])
+        assert w.act_move_hot.isEnabled()
+        assert w.act_delete.isEnabled()
+    finally:
+        w.close()
+
+
+def test_multi_root_journal_recovery_two_hf_roots(qapp, multi_root_home):
+    """Req. 8 — startup journal recovery sweeps both HF-layout roots."""
+    from hf_analyst.models import RootKind
+    from hf_analyst.ui.main_window import MainWindow
+
+    mr = multi_root_home
+    cold = mr.home.parent / "recovery_cold"
+    cold.mkdir(parents=True, exist_ok=True)
+    cfg = mr.config
+    cfg.cold_storage_path = str(cold)
+
+    targets = {}
+    for root_path, name in ((mr.hf_root, "models--acme--crashed"),
+                            (mr.external_hf_root, "models--acme--crashed-ext")):
+        target = cold / "acme" / name
+        (target / "blobs").mkdir(parents=True, exist_ok=True)
+        (target / "blobs" / "deadbeef").write_bytes(b"data")
+        link = root_path / name
+        os.symlink(str(target), link)
+        old = root_path / f"{name}.hfmove-old-12345"
+        old.mkdir()
+        (old / "leftover").write_text("stale copy")
+        targets[root_path] = (link, target, old)
+
+    roots, _scan = _discover_and_scan(mr, cfg=cfg)
+    assert [r.kind for r in roots].count(RootKind.HF_CACHE) == 1
+    assert any(r.kind is RootKind.HF_CACHE_EXTERNAL for r in roots)
+
+    w = MainWindow(cfg, config_path=tmp_path_config(mr), run_roots=roots)
+    try:
+        actions = w.recovered_move_actions
+        assert sum(1 for a in actions if a["action"] == "removed_old_dir") == 2
+        for root_path, (link, target, old) in targets.items():
+            assert not old.exists(), f"stale dir under {root_path} must be removed"
+            assert link.is_symlink() and link.resolve() == target
+        assert "Recovered" in w.statusBar().currentMessage()
+    finally:
+        w.close()
+
+
+def test_report_script_renders_multi_root_cache(multi_root_home, tmp_path):
+    """Req. 5 — the report renders a Cache trees table + per-tree model tables."""
+    mr = multi_root_home
+    out = tmp_path / "report.md"
+    xdg = tmp_path / "xdg"
+    (xdg / "hf-cache-analyst").mkdir(parents=True)
+    (xdg / "hf-cache-analyst" / "config.json").write_text(
+        json.dumps(mr.config.to_dict()), encoding="utf-8"
+    )
+    env = dict(
+        os.environ,
+        HOME=str(mr.home),
+        XDG_CONFIG_HOME=str(xdg),
+    )
+    for var in ("HF_HUB_CACHE", "HF_HOME", "HUGGINGFACE_HUB_CACHE", "XDG_CACHE_HOME",
+                "UNSLOTH_STUDIO_HOME", "STUDIO_HOME", "UNSLOTH_HOME"):
+        env.pop(var, None)
+    proc = subprocess.run(
+        [sys.executable, str(REPO_ROOT / "scripts" / "report_real_cache.py"),
+         "--out", str(out)],
+        capture_output=True, text=True, timeout=120, cwd=str(REPO_ROOT), env=env,
+    )
+    assert proc.returncode == 0, proc.stderr
+    text = out.read_text(encoding="utf-8")
+    assert "## Cache trees" in text
+    assert "| Tree | Kind | Path | Source | Layout | Models | Unique | Logical | RO | Warnings |" in text
+    for kind in ("hf_cache", "unsloth", "lmstudio", "hf_cache_external", "models_folder"):
+        assert f"| {kind} |" in text, kind
+    assert "Hugging Face cache" in text and "LM Studio models" in text
+    assert "`lmstudio-community/Qwen3-8B-GGUF`" in text
+    assert "`acme/shared-alpha`" in text
+    assert "| Models | 10 |" in text
+    assert "Shared blobs (refcount > 1)" in text
+    assert "| Tree | Repository | State |" in text
+    # read-only generation: the fixture trees are unchanged (mtime/size snapshot)
+    before = {str(p): stat_tree(p) for p in (
+        mr.hf_root, mr.unsloth_root, mr.lmstudio_root,
+        mr.external_hf_root, mr.generic_root,
+    )}
+    proc2 = subprocess.run(
+        [sys.executable, str(REPO_ROOT / "scripts" / "report_real_cache.py"),
+         "--out", str(out)],
+        capture_output=True, text=True, timeout=120, cwd=str(REPO_ROOT), env=env,
+    )
+    assert proc2.returncode == 0, proc2.stderr
+    for p, snap in before.items():
+        assert stat_tree(Path(p)) == snap
+
+
+# --------------------------------------------------------------------------- #
+# SP-15 req. 9 — live read-only checks (never mutates the live cache)
+# --------------------------------------------------------------------------- #
+def test_live_multi_root_scan_is_read_only(real_cache):
+    """discover_roots + scan_roots on the real home; live cache unchanged."""
+    from hf_analyst.models import RootKind
+    from hf_analyst.multiscan import scan_roots
+    from hf_analyst.roots import discover_roots
+
+    before = stat_tree(real_cache)
+    roots = discover_roots(Config())
+    scan = scan_roots(roots, config=Config())
+    assert any(r.kind is RootKind.HF_CACHE for r in scan.roots)
+    hf_root = next(r for r in scan.roots if r.kind is RootKind.HF_CACHE)
+    assert Path(hf_root.real_path or hf_root.path).resolve() == real_cache.resolve()
+    assert len(scan.models) == 4
+    assert all(m.state is CacheState.COMPLETE for m in scan.models)
+    single = scan_cache(real_cache)
+    assert scan.total_unique_bytes == single.total_unique_bytes
+    assert scan.total_logical_bytes == single.total_logical_bytes
+    assert stat_tree(real_cache) == before, "live cache must stay untouched"
+
+
+def test_live_scan_only_json_has_roots(real_cache, tmp_path):
+    """--scan-only JSON carries `roots` with the live HF tree; --cache still works."""
+    xdg = tmp_path / "xdg"
+    xdg.mkdir()
+    env = dict(os.environ, XDG_CONFIG_HOME=str(xdg))
+    proc = subprocess.run(
+        [sys.executable, "-m", "hf_analyst", "--scan-only"],
+        capture_output=True, text=True, timeout=60, cwd=str(REPO_ROOT), env=env,
+    )
+    assert proc.returncode == 0, proc.stderr
+    data = json.loads(proc.stdout)
+    assert "roots" in data and data["roots"]
+    hf_roots = [r for r in data["roots"] if r["kind"] == "hf_cache"]
+    assert hf_roots, data["roots"]
+    assert Path(hf_roots[0]["real_path"] or hf_roots[0]["path"]).resolve() == real_cache.resolve()
+    assert len(data["models"]) == 4
+    assert all("root_id" in m and "root_kind" in m and "layout" in m
+               for m in data["models"])
+
+    # legacy --cache path still emits the old keys + the single root entry
+    proc2 = subprocess.run(
+        [sys.executable, "-m", "hf_analyst", "--scan-only", "--cache", str(real_cache)],
+        capture_output=True, text=True, timeout=60, cwd=str(REPO_ROOT), env=env,
+    )
+    assert proc2.returncode == 0, proc2.stderr
+    data2 = json.loads(proc2.stdout)
+    assert Path(data2["cache_root"]) == real_cache
+    assert data2["source"] == "argument"
+    assert len(data2["models"]) == 4
+    assert len(data2["roots"]) == 1
+    assert data2["total_unique_bytes"] == data["total_unique_bytes"]
+
+
+def test_live_self_test_exits_zero(real_cache, tmp_path):
+    """--self-test on the live cache logs roots=… models=4 and exits 0."""
+    xdg = tmp_path / "xdg"
+    xdg.mkdir()
+    env = dict(os.environ, QT_QPA_PLATFORM="offscreen",
+               XDG_CONFIG_HOME=str(xdg))
+    before = stat_tree(real_cache)
+    proc = subprocess.run(
+        [sys.executable, "-m", "hf_analyst", "--self-test"],
+        capture_output=True, text=True, timeout=60, cwd=str(REPO_ROOT), env=env,
+    )
+    assert proc.returncode == 0, proc.stderr
+    first = next(line for line in proc.stdout.splitlines()
+                 if line.startswith("[self-test] roots="))
+    assert "roots=" in first and "models=4" in first and "complete=4" in first
+    assert any(line.startswith("[self-test]   root=") and "kind=hf_cache" in line
+               for line in proc.stdout.splitlines())
+    assert stat_tree(real_cache) == before
+
+
+# --------------------------------------------------------------------------- #
+# SP-15 req. 10 — performance smoke & scan boundaries
+# --------------------------------------------------------------------------- #
+def test_performance_smoke_live_and_synthetic(real_cache, tmp_path):
+    from hf_analyst.multiscan import scan_roots
+    from hf_analyst.roots import discover_roots, make_root
+    from hf_analyst.scanner import scan_cache
+
+    # discovery of the live home is fast
+    t0 = time.perf_counter()
+    roots = discover_roots(Config())
+    discovery_s = time.perf_counter() - t0
+    assert discovery_s < 0.5, f"live discovery took {discovery_s:.3f}s"
+
+    # live HF root scan is fast
+    t0 = time.perf_counter()
+    scan = scan_cache(real_cache)
+    scan_s = time.perf_counter() - t0
+    assert len(scan.models) == 4
+    assert scan_s < 0.5, f"live HF scan took {scan_s:.3f}s"
+
+    # synthetic folder root: 100 model dirs / 1 000 files
+    folder = tmp_path / "many_models"
+    for i in range(100):
+        model_dir = folder / f"publisher{i % 5}" / f"model-{i:03d}"
+        model_dir.mkdir(parents=True)
+        for j in range(10):
+            (model_dir / f"part-{j:02d}.gguf").write_bytes(b"x" * 16)
+    decoy = tmp_path / "outside" / "decoy-model"
+    decoy.mkdir(parents=True)
+    (decoy / "weights.gguf").write_bytes(b"y" * 32)
+
+    root = make_root(RootKind.MODELS_FOLDER, folder, label="Many", source="test")
+    t0 = time.perf_counter()
+    big = scan_roots([root], config=Config(), mounts=MountTable())
+    folder_s = time.perf_counter() - t0
+    assert len(big.models) == 100
+    assert folder_s < 2.0, f"100-model folder scan took {folder_s:.3f}s"
+    # no traversal outside the configured root
+    folder_resolved = folder.resolve()
+    for m in big.models:
+        p = Path(m.path).resolve()
+        assert p == folder_resolved or folder_resolved in p.parents, p
+        assert p != decoy.resolve() and decoy.resolve() not in p.parents
+    assert not any("decoy" in m.repo_id for m in big.models)
+
+
+class _CancelOnFirstPoll:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def raise_if_cancelled(self) -> None:
+        self.calls += 1
+        raise Cancelled()
+
+
+def test_cancel_token_stops_multi_root_scan_between_roots(multi_root_home):
+    from hf_analyst.models import Cancelled
+
+    mr = multi_root_home
+    roots = discover_roots(mr.config, env=mr.env, home=mr.home, mounts=MountTable())
+    token = _CancelOnFirstPoll()
+    with pytest.raises(Cancelled):
+        scan_roots(roots, config=mr.config, mounts=MountTable(), cancel=token)
+    assert token.calls == 1

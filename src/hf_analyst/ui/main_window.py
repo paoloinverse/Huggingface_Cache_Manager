@@ -193,6 +193,7 @@ class MainWindow(QMainWindow):
         *,
         config_path: Path | str | None = None,
         parent: QWidget | None = None,
+        run_roots: list[ModelRoot] | None = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("HF Cache Analyst")
@@ -202,6 +203,11 @@ class MainWindow(QMainWindow):
         self._config = config if config is not None else Config.load(config_path)
         self._config_path = Path(config_path) if config_path is not None else None
         self._scan: CacheScan | None = None
+        # SP-15: run-only root list (CLI ``--root``/``--no-auto-roots``/``--cache``)
+        # — scanned instead of discovery, never written to the config file.
+        self._run_roots: list[ModelRoot] | None = (
+            list(run_roots) if run_roots else None
+        )
 
         # -- model + proxy + tree (req. 1) ------------------------------------ #
         self._model = CacheTreeModel(self)
@@ -456,7 +462,11 @@ class MainWindow(QMainWindow):
         try:
             # SP-14 req. 13 — sweep every enabled HF-layout root × destination roots.
             try:
-                all_roots = list(getattr(self._scan, "roots", None) or ()) or discover_roots(self._config)
+                all_roots = (
+                    list(getattr(self._scan, "roots", None) or ())
+                    or self._run_roots
+                    or discover_roots(self._config)
+                )
             except Exception:  # pragma: no cover - discovery never raises
                 all_roots = []
             hf_roots: list[Path] = []
@@ -1058,7 +1068,10 @@ class MainWindow(QMainWindow):
         """
         if self._runner.busy:
             return None
-        worker = self._runner.submit_scan(None, self._config)
+        if self._run_roots is not None:
+            worker = self._runner.submit_scan(None, self._config, roots=self._run_roots)
+        else:
+            worker = self._runner.submit_scan(None, self._config)
         self._refresh_busy_ui()
         return worker
 
@@ -1074,7 +1087,7 @@ class MainWindow(QMainWindow):
         try:
             # SP-14 req. 1 — synchronous multi-root scan over every discovered tree
             # (the async application path is ``_start_scan`` → ScanWorker).
-            scan = scan_roots(None, config=self._config)
+            scan = scan_roots(self._run_roots, config=self._config)
         finally:
             if app is not None:
                 app.restoreOverrideCursor()

@@ -6,7 +6,7 @@
 | **Milestones** | M13 |
 | **Depends on** | SP-14 |
 | **Blocks** | release v0.2 |
-| **Status** | 📋 Planned |
+| **Status** | ✅ Done |
 
 ## Goal
 Ship the multi-tree feature: headless CLI/JSON schema for all roots, README documentation a newbie can follow, regenerated live-cache report, and a slow end-to-end suite that exercises discovery → scan → tree → operations across every root kind without ever mutating the live cache.

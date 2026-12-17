@@ -58,6 +58,7 @@ __all__ = [
     "validate_roots",
     "read_lmstudio_settings",
     "probe_studio_db",
+    "add_user_roots",
 ]
 
 logger = logging.getLogger(__name__)
@@ -750,6 +751,57 @@ def discover_roots(config=None, env=None, *, home=None, mounts=None) -> list[Mod
             if w not in deduped[0].warnings:
                 deduped[0].warnings.append(w)
     return deduped
+
+
+def add_user_roots(roots, specs, *, source="cli", mounts=None, home=None) -> list[ModelRoot]:
+    """Append user-supplied roots ``(kind, path)`` specs to ``roots`` in place.
+
+    Used by the CLI ``--root KIND:PATH`` flag (SP-15 req. 2): each spec is
+    normalised with :func:`normalize_root_path` (so ``.../huggingface`` becomes
+    ``.../huggingface/hub`` when it looks like a hub) and built with
+    :func:`make_root` (``user_defined=True``, ``source``).  A spec whose
+    canonical path already belongs to a root in ``roots`` is skipped and the
+    kept root records ``"also detected as <kind> (<source>)"`` (same rule as
+    discovery).  Nesting is re-annotated on all roots afterwards.  Never raises;
+    returns the same list.
+    """
+    out = roots if isinstance(roots, list) else list(roots or ())
+    added = False
+    for spec in specs or ():
+        try:
+            kind_raw, path_raw = spec
+            kind = kind_raw if isinstance(kind_raw, RootKind) else RootKind(str(kind_raw))
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(path_raw, (str, os.PathLike)) or not str(path_raw).strip():
+            continue
+        try:
+            path = normalize_root_path(_abs_with_home(str(path_raw).strip(), home))
+            root = make_root(
+                kind, path, label="", source=source, user_defined=True,
+                mounts=mounts, home=home,
+            )
+        except (OSError, ValueError, RuntimeError, TypeError):  # pragma: no cover - defensive
+            continue
+        if kind is RootKind.HF_CACHE_EXTERNAL:
+            root.layout = LayoutKind.HF_HUB
+        key = _canonical_key(root.path)
+        kept = None
+        if key is not None:
+            for existing in out:
+                if _canonical_key(existing.path) == key:
+                    kept = existing
+                    break
+        if kept is not None:
+            note = f"also detected as {kind.value} ({source})"
+            if note not in kept.warnings:
+                kept.warnings.append(note)
+            continue
+        out.append(root)
+        added = True
+    if added:
+        _annotate_nested(out)
+    return out
 
 
 # --------------------------------------------------------------------------- #
