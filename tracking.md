@@ -569,3 +569,8 @@
 - [x] Version bumped to **0.2.0** (`src/hf_analyst/__init__.py`, `pyproject.toml`, scaffold test); `subplans/00-index.md` statuses updated
 - [x] `tracking.md` final state appended; commit & push to `origin/main`
 - **STATE:** SP-00 ✅ · SP-01 ✅ · SP-02 ✅ · SP-03 ✅ · SP-04 ✅ · SP-05 ✅ · SP-06 ✅ · SP-07 ✅ · SP-08 ✅ · SP-09 ✅ · SP-10 ✅ · SP-11 ✅ · SP-12 ✅ · SP-13 ✅ · SP-14 ✅ · SP-15 ✅ · M1..M9: 9/9 · M10..M13: 4/4 · tests: 733 passed (24 slow, 15 realcache) · version 0.2.0
+
+### 2026-12-17 · GIT · SP-15 committed & pushed
+
+- **Did:** commit `00bac6b` "SP-15: CLI multi-root JSON/--root/--no-auto-roots/--self-test, multi-tree report + docs, README cache-trees guide, multi-root e2e/perf/live tests, release v0.2.0 (add_user_roots helper, MainWindow run_roots seam, multi_root_home fixture, 31 new tests, version 0.2.0)" pushed to origin/main (`e4f7957..00bac6b`): modified `src/hf_analyst/main.py`, `src/hf_analyst/roots.py`, `src/hf_analyst/ui/main_window.py`, `src/hf_analyst/__init__.py`, `pyproject.toml`, `scripts/report_real_cache.py`, `docs/real-cache-scan.md`, `README.md`, `subplans/00-index.md`, `subplans/SP-15-cli-docs-multi-root-e2e.md` (status ✅), `tests/conftest.py`, `tests/test_main_cli.py`, `tests/test_e2e.py`, `tests/test_roots.py`, `tests/test_main_window.py`, `tests/test_scaffold.py`, this tracking log (STARTED + DONE + release checklist v0.2 with ADL-61…65).
+- **STATE:** SP-00 ✅ · SP-01 ✅ · SP-02 ✅ · SP-03 ✅ · SP-04 ✅ · SP-05 ✅ · SP-06 ✅ · SP-07 ✅ · SP-08 ✅ · SP-09 ✅ · SP-10 ✅ · SP-11 ✅ · SP-12 ✅ · SP-13 ✅ · SP-14 ✅ (pushed `dbf81c6`) · SP-15 ✅ (pushed `00bac6b`) · M1..M9: 9/9 · M10..M13: 4/4 · tests: 733 passed (24 slow, 15 realcache) · version 0.2.0
