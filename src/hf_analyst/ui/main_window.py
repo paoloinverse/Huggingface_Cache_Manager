@@ -58,9 +58,10 @@ from ..operations import (
     execute_move,
     plan_delete,
     preflight_move,
+    recover_journal,
     redownload_many,
 )
-from ..scanner import format_bytes, scan_cache
+from ..scanner import discover_cache_root, format_bytes, scan_cache
 from ..workers import OperationWorker, TaskRunner
 from .delegates import (
     RED,
@@ -88,6 +89,11 @@ SHUTDOWN_WAIT_MS = 5000
 
 #: maximum pixel width of the elided cache-root status label (req. 4)
 ROOT_LABEL_MAX_WIDTH = 420
+
+#: SP-10 — shown when the cache root sits on a read-only mount (actions disabled)
+READ_ONLY_MESSAGE = (
+    "Cache root is on a read-only mount — move, delete and redownload are disabled."
+)
 
 
 class ClickableLabel(QLabel):
@@ -190,6 +196,10 @@ class MainWindow(QMainWindow):
         if self._config.load_warnings:
             self.statusBar().showMessage(" · ".join(self._config.load_warnings))
 
+        # -- SP-08 handoff: clean up after a move that was killed mid-flight ---- #
+        self._recovered_move_actions: list[dict] = []
+        self._recover_interrupted_moves()
+
     # ------------------------------------------------------------------ #
     # public API (tests + SP-07/08/09 hooks)
     # ------------------------------------------------------------------ #
@@ -273,6 +283,44 @@ class MainWindow(QMainWindow):
         self._sync_move_style_combo()
         self._apply_saved_column_widths()
         self.start_scan()
+
+    @property
+    def recovered_move_actions(self) -> list[dict]:
+        """Actions taken by the startup journal-recovery sweep (SP-10 hook)."""
+        return list(self._recovered_move_actions)
+
+    def _recover_interrupted_moves(self) -> None:
+        """SP-08 handoff / SP-10 startup hook — clean up after a crashed move.
+
+        :func:`~hf_analyst.operations.recover_journal` sweeps the cache root for
+        swap artefacts and every destination root for journals left by a move
+        that was killed mid-flight.  The destination roots are the configured
+        Hot/Cold paths plus the last custom destination — the only places this
+        app ever moves models to — so with none configured the sweep is skipped
+        entirely.  Best-effort housekeeping: never raises.
+        """
+        roots = [
+            p for p in (
+                self._config.hot_storage_path,
+                self._config.cold_storage_path,
+                self._config.last_custom_move_dir,
+            )
+            if str(p or "").strip()
+        ]
+        if not roots:
+            return
+        try:
+            cache_root, _rule = discover_cache_root(self._config)
+            actions: list[dict] = []
+            for root in roots:
+                actions.extend(recover_journal(cache_root, root))
+        except Exception:  # pragma: no cover - recovery must never block startup
+            return
+        self._recovered_move_actions = actions
+        if actions:
+            self.statusBar().showMessage(
+                f"Recovered {len(actions)} item(s) from an interrupted move.", 8000
+            )
 
     # ------------------------------------------------------------------ #
     # construction helpers
@@ -605,11 +653,15 @@ class MainWindow(QMainWindow):
 
         SP-07 req. 10 additionally gates every action off while a worker runs
         (Rescan included), so the busy UI can never be stacked on top of a scan.
+        SP-10: a read-only cache root disables every destructive action (move,
+        delete, redownload) — the engines would refuse anyway, the UI just
+        never offers them.
         """
         blocked = self._runner.busy
+        read_only = bool(self._scan is not None and self._scan.read_only)
         checked = self.checked_models()
-        has_checked = bool(checked) and not blocked
-        any_incomplete = (not blocked) and any(
+        has_checked = bool(checked) and not blocked and not read_only
+        any_incomplete = (not blocked) and (not read_only) and any(
             _is_incomplete_or_aborted(m) for m in checked
         )
         self.act_rescan.setEnabled(not blocked)
@@ -625,6 +677,9 @@ class MainWindow(QMainWindow):
             self.lbl_states.setText("")
             self.lbl_scanned.setText("not scanned")
             return
+        if scan.read_only:
+            # SP-10 — destructive actions are disabled; say why.
+            self.statusBar().showMessage(READ_ONLY_MESSAGE, 8000)
 
         # state counts (req. 4 sketch "3 ✓ 1 ! 0 ✗"; unknown appended only when > 0)
         counts = {s.value: 0 for s in CacheState}

@@ -1,0 +1,14 @@
+# HF Cache Analyst — desktop-entry TEMPLATE (not installed as-is).
+# install.sh replaces @EXEC@ with the absolute path of the venv launcher
+# (.venv/bin/hf-cache-analyst) and copies the result to
+# ~/.local/share/applications/hf-cache-analyst.desktop.
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=HF Cache Analyst
+Comment=Inspect, visualize and safely manage Hugging Face Hub caches
+Exec=@EXEC@
+Icon=drive-harddisk
+Terminal=false
+Categories=Utility;FileTools;
+StartupWMClass=hf-cache-analyst

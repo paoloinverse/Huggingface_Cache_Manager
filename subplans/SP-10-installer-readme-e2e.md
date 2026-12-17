@@ -6,7 +6,7 @@
 | **Milestones** | M9 |
 | **Depends on** | SP-09 |
 | **Blocks** | release |
-| **Status** | ☐ Not started |
+| **Status** | ✅ Done (2026-12-17) — see tracking.md LOG |
 
 ## Goal
 Make the app installable by a newbie on Ubuntu 24.04/26.04 in three commands, document it, and run the whole edge-case matrix end to end.
