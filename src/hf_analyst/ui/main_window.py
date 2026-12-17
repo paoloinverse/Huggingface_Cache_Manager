@@ -1,0 +1,755 @@
+"""The application's main window (SP-06).
+
+Assembles the real UI around SP-05's model/delegates: toolbar in the exact
+req.-1 order, debounced search on a second toolbar row, move-style toggle bound
+to the config, status-bar widgets, selection-dependent action enabling with the
+red Delete accent, menus (req. 6), config autoload/persistence incl. window
+geometry/state/column widths via ``QByteArray`` base64 (req. 7) and an
+empty-state guidance page when the cache root is missing (req. 9).
+
+Scanning runs **synchronously** here behind a seam: :meth:`MainWindow.start_scan`
+→ :meth:`MainWindow._start_scan` → :meth:`MainWindow._do_scan`.  SP-07 replaces
+the body of ``_start_scan`` with the ScanWorker launch; everything else (button
+wiring, status labels, empty-state handling) stays as-is.
+
+Risk-note compliance: every fatal-ish surface goes through the overridable
+:meth:`MainWindow._show_error`; dialogs are only opened from action handlers
+(never during construction), so ``--self-test`` and offscreen tests stay modal-free.
+"""
+from __future__ import annotations
+
+from pathlib import Path
+
+from PySide6.QtCore import (
+    QByteArray,
+    Qt,
+    QTimer,
+    Signal,
+)
+from PySide6.QtGui import QAction, QColor, QFontMetrics, QPalette
+from PySide6.QtWidgets import (
+    QApplication,
+    QComboBox,
+    QDialog,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QProgressBar,
+    QStackedWidget,
+    QToolBar,
+    QTreeView,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ..config import Config
+from ..models import CacheScan, CacheState, ModelEntry, MoveStyle
+from ..scanner import format_bytes, scan_cache
+from .delegates import (
+    RED,
+    QuantDelegate,
+    SizeDelegate,
+    StateBadgeDelegate,
+    StorageDelegate,
+)
+from .dialogs import (
+    AboutDialog,
+    DeleteDialog,
+    MoveDialog,
+    ProblemsDialog,
+    SettingsDialog,
+)
+from .tree_model import COLUMN_COUNT, CacheFilterProxy, CacheTreeModel
+
+__all__ = ["MainWindow", "SEARCH_DEBOUNCE_MS"]
+
+#: req. 2 — search input debounce before the proxy filter re-evaluates
+SEARCH_DEBOUNCE_MS = 150
+
+#: maximum pixel width of the elided cache-root status label (req. 4)
+ROOT_LABEL_MAX_WIDTH = 420
+
+
+class ClickableLabel(QLabel):
+    """A :class:`QLabel` that emits ``clicked`` on left press (states label)."""
+
+    clicked = Signal()
+
+    def mousePressEvent(self, event) -> None:  # pragma: no cover - Qt plumbing
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit()
+        super().mousePressEvent(event)
+
+
+class MainWindow(QMainWindow):
+    """Top-level window; see the module docstring for the SP-07 seam."""
+
+    #: emitted when a MoveDialog is confirmed (SP-08 connects to this)
+    moveRequested = Signal(object)   # dialogs.MoveRequest
+    #: emitted when a DeleteDialog is double-confirmed (SP-09 connects)
+    deleteRequested = Signal(object)  # dialogs.DeleteRequest
+    #: emitted for Redownload Incomplete with the repo ids involved (SP-09)
+    redownloadRequested = Signal(list)  # list[str]
+
+    def __init__(
+        self,
+        config: Config | None = None,
+        *,
+        config_path: Path | str | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("HF Cache Analyst")
+        self.resize(1100, 640)
+
+        # -- config (req. 7): autoloaded here when not injected --------------- #
+        self._config = config if config is not None else Config.load(config_path)
+        self._config_path = Path(config_path) if config_path is not None else None
+        self._scan: CacheScan | None = None
+
+        # -- model + proxy + tree (req. 1) ------------------------------------ #
+        self._model = CacheTreeModel(self)
+        self._proxy = CacheFilterProxy(self)
+        self._proxy.setSourceModel(self._model)
+
+        self._tree = QTreeView()
+        self._tree.setModel(self._proxy)
+        self._tree.setAlternatingRowColors(False)
+        self._tree.setSelectionMode(QTreeView.SelectionMode.ExtendedSelection)
+        # column delegates per SP-05 (cols 1..4; col 0/5 keep the default renderer,
+        # their content lives in DisplayRole + ToolTipRole which Qt shows anyway)
+        self._tree.setItemDelegateForColumn(1, StateBadgeDelegate(self._tree))
+        self._tree.setItemDelegateForColumn(2, SizeDelegate(self._tree))
+        self._tree.setItemDelegateForColumn(3, QuantDelegate(self._tree))
+        self._tree.setItemDelegateForColumn(4, StorageDelegate(self._tree))
+
+        # -- central: stacked tree page / empty-state guidance (req. 9) -------- #
+        self._stack = QStackedWidget()
+        self._empty_page = QWidget()
+        empty_lay = QVBoxLayout(self._empty_page)
+        empty_lay.addStretch(1)
+        self.empty_label = QLabel("")
+        self.empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty_label.setWordWrap(True)
+        self.empty_label.setMaximumWidth(680)
+        empty_lay.addWidget(self.empty_label)
+        empty_lay.addStretch(2)
+        self._stack.addWidget(self._tree)
+        self._stack.addWidget(self._empty_page)
+        self.setCentralWidget(self._stack)
+
+        self._build_actions()
+        self._build_toolbars()
+        self._build_menus()
+        self._build_statusbar()
+
+        # -- wiring -------------------------------------------------------------#
+        self._model.dataChanged.connect(self._on_model_data_changed)
+
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(SEARCH_DEBOUNCE_MS)
+        self._search_timer.timeout.connect(self._apply_search_now)
+        self.edit_search.textChanged.connect(lambda _t: self._search_timer.start())
+
+        # -- restore persisted UI state (req. 7) --------------------------------#
+        self._sync_move_style_combo()
+        self._apply_saved_column_widths()
+        self._restore_window_state()
+
+        self._update_action_states()
+        self._refresh_status_labels()
+        if self._config.load_warnings:
+            self.statusBar().showMessage(" · ".join(self._config.load_warnings))
+
+    # ------------------------------------------------------------------ #
+    # public API (tests + SP-07/08/09 hooks)
+    # ------------------------------------------------------------------ #
+    @property
+    def tree(self) -> QTreeView:
+        return self._tree
+
+    @property
+    def proxy(self) -> CacheFilterProxy:
+        return self._proxy
+
+    @property
+    def source_model(self) -> CacheTreeModel:
+        return self._model
+
+    @property
+    def config(self) -> Config:
+        return self._config
+
+    @property
+    def scan(self) -> CacheScan | None:
+        return self._scan
+
+    @property
+    def stack(self) -> QStackedWidget:
+        return self._stack
+
+    @property
+    def main_toolbar(self) -> QToolBar:
+        return self._tb_main
+
+    @property
+    def filter_toolbar(self) -> QToolBar:
+        return self._tb_filter
+
+    @property
+    def move_style_combo(self) -> QComboBox:
+        return self.combo_move_style
+
+    def checked_models(self) -> list[ModelEntry]:
+        """Checked models in scan order (what Move/Delete/Redownload act on)."""
+        return self._model.checked_models() if self._scan is not None else []
+
+    def apply_scan(self, scan: CacheScan | None) -> None:
+        """Install a fresh :class:`CacheScan` into the tree + status bar.
+
+        Public because tests inject fixture scans directly (test plan) and
+        SP-07's ScanWorker will call it from ``finished(CacheScan)``.
+        """
+        self._scan = scan
+        self._model.set_scan(scan)
+        root = Path(scan.cache_root) if scan is not None and scan.cache_root else None
+        if root is None or not root.is_dir():
+            shown = root if root is not None else "(no cache root configured)"
+            self.empty_label.setText(
+                f"No Hugging Face cache found at:\n{shown}\n\n"
+                "Open File → Settings… to choose your cache folder "
+                "(or set the HF_HUB_CACHE environment variable), then press Rescan Cache."
+            )
+            self._stack.setCurrentWidget(self._empty_page)
+        else:
+            self._stack.setCurrentWidget(self._tree)
+        self._update_action_states()
+        self._refresh_status_labels()
+
+    def start_scan(self):
+        """Public scan entry (Rescan/Refresh, ``main()``); returns the new scan.
+
+        Seam for SP-07: this delegates to :meth:`_start_scan`, whose body is
+        what the worker infrastructure replaces — callers never change.
+        """
+        return self._start_scan()
+
+    def apply_config(self) -> None:
+        """Re-sync UI bits derived from the config, then rescan (req. 7)."""
+        self._sync_move_style_combo()
+        self._apply_saved_column_widths()
+        self.start_scan()
+
+    # ------------------------------------------------------------------ #
+    # construction helpers
+    # ------------------------------------------------------------------ #
+    def _build_actions(self) -> None:
+        self.act_rescan = QAction("Rescan Cache", self)
+        self.act_rescan.setObjectName("act_rescan")
+        self.act_rescan.triggered.connect(self.start_scan)
+
+        self.act_select_all = QAction("Select All", self)
+        self.act_select_all.setObjectName("act_select_all")
+        self.act_select_all.triggered.connect(self._model.check_all)
+
+        self.act_unselect_all = QAction("Unselect All", self)
+        self.act_unselect_all.setObjectName("act_unselect_all")
+        self.act_unselect_all.triggered.connect(self._model.clear_checks)
+
+        self.act_select_incomplete = QAction("Select Incomplete / Aborted", self)
+        self.act_select_incomplete.setObjectName("act_select_incomplete")
+        self.act_select_incomplete.triggered.connect(
+            lambda: self._model.check_models(_is_incomplete_or_aborted)
+        )
+
+        self.act_expand_all = QAction("Expand All", self)
+        self.act_expand_all.setObjectName("act_expand_all")
+        self.act_expand_all.triggered.connect(self._tree.expandAll)
+
+        self.act_collapse_all = QAction("Collapse All", self)
+        self.act_collapse_all.setObjectName("act_collapse_all")
+        self.act_collapse_all.triggered.connect(self._tree.collapseAll)
+
+        self.act_redownload = QAction("Redownload Incomplete", self)
+        self.act_redownload.setObjectName("act_redownload")
+        self.act_redownload.setToolTip(
+            "Re-download checked models whose state is Partial or Aborted"
+        )
+        self.act_redownload.triggered.connect(self._on_redownload)
+
+        self.act_move_hot = QAction("Move to Hot", self)
+        self.act_move_hot.setObjectName("act_move_hot")
+        self.act_move_hot.triggered.connect(lambda: self._open_move("hot"))
+
+        self.act_move_cold = QAction("Move to Cold", self)
+        self.act_move_cold.setObjectName("act_move_cold")
+        self.act_move_cold.triggered.connect(lambda: self._open_move("cold"))
+
+        self.act_move_elsewhere = QAction("Move Elsewhere…", self)
+        self.act_move_elsewhere.setObjectName("act_move_elsewhere")
+        self.act_move_elsewhere.triggered.connect(lambda: self._open_move("elsewhere"))
+
+        self.act_delete = QAction("Delete Selected", self)
+        self.act_delete.setObjectName("act_delete")
+        self.act_delete.setToolTip(
+            "Delete checked models (two-step confirmation; shared blobs are kept by refcount)"
+        )
+        self.act_delete.triggered.connect(self._on_delete_clicked)
+
+        # -- menus (req. 6) ----------------------------------------------------#
+        self.act_import_config = QAction("Import Configuration…", self)
+        self.act_import_config.setObjectName("act_import_config")
+        self.act_import_config.triggered.connect(self._on_import_config)
+
+        self.act_export_config = QAction("Export Configuration…", self)
+        self.act_export_config.setObjectName("act_export_config")
+        self.act_export_config.triggered.connect(self._on_export_config)
+
+        self.act_reset_defaults = QAction("Reset to Defaults", self)
+        self.act_reset_defaults.setObjectName("act_reset_defaults")
+        self.act_reset_defaults.triggered.connect(self._on_reset_defaults)
+
+        self.act_settings = QAction("Settings…", self)
+        self.act_settings.setObjectName("act_settings")
+        self.act_settings.triggered.connect(self._on_settings)
+
+        self.act_quit = QAction("Quit", self)
+        self.act_quit.setObjectName("act_quit")
+        self.act_quit.setShortcut("Ctrl+Q")
+        self.act_quit.triggered.connect(self.close)  # closeEvent persists config
+
+        self.act_view_refresh = QAction("Refresh", self)
+        self.act_view_refresh.setObjectName("act_view_refresh")
+        self.act_view_refresh.triggered.connect(self.start_scan)
+
+        self.act_about = QAction("About", self)
+        self.act_about.setObjectName("act_about")
+        self.act_about.triggered.connect(lambda: AboutDialog(self).exec())
+
+    def _build_toolbars(self) -> None:
+        # req. 1 — exact action order, separators between the five groups
+        self._tb_main = QToolBar("Main", self)
+        self._tb_main.setObjectName("mainToolBar")
+        self._tb_main.setMovable(False)
+        self.addToolBar(self._tb_main)
+
+        tb = self._tb_main
+        tb.addAction(self.act_rescan)
+        tb.addSeparator()
+        tb.addAction(self.act_select_all)
+        tb.addAction(self.act_unselect_all)
+        tb.addAction(self.act_select_incomplete)
+        tb.addSeparator()
+        tb.addAction(self.act_expand_all)
+        tb.addAction(self.act_collapse_all)
+        tb.addSeparator()
+        tb.addAction(self.act_redownload)
+        tb.addAction(self.act_move_hot)
+        tb.addAction(self.act_move_cold)
+        tb.addAction(self.act_move_elsewhere)
+        tb.addAction(self.act_delete)
+        tb.addSeparator()
+
+        # req. 3 — move-style toggle (combo variant), bound to config + persisted
+        self.combo_move_style = QComboBox()
+        self.combo_move_style.setObjectName("comboMoveStyle")
+        self.combo_move_style.addItem("Move & Symlink (keep usable)", MoveStyle.SYMLINK.value)
+        self.combo_move_style.addItem("Prune & Move (detach)", MoveStyle.PRUNE.value)
+        self.combo_move_style.setToolTip(
+            "Default style for Move to Hot / Cold / Elsewhere (persisted in the config)"
+        )
+        self._updating_style_combo = False
+        self.combo_move_style.currentIndexChanged.connect(self._on_move_style_changed)
+        tb.addWidget(self.combo_move_style)
+
+        # req. 2 — second toolbar row: debounced search line edit
+        self.addToolBarBreak(Qt.ToolBarArea.TopToolBarArea)
+        self._tb_filter = QToolBar("Filter", self)
+        self._tb_filter.setObjectName("filterToolBar")
+        self._tb_filter.setMovable(False)
+        self.addToolBar(self._tb_filter)
+
+        self.edit_search = QLineEdit()
+        self.edit_search.setObjectName("editSearch")
+        self.edit_search.setPlaceholderText("Filter by model, quant or state…")
+        self.edit_search.setClearButtonEnabled(True)
+        self.edit_search.setMinimumWidth(420)
+        self._tb_filter.addWidget(self.edit_search)
+
+    def _build_menus(self) -> None:
+        mb = self.menuBar()
+        m_file = mb.addMenu("File")
+        m_file.addAction(self.act_import_config)
+        m_file.addAction(self.act_export_config)
+        m_file.addAction(self.act_reset_defaults)
+        m_file.addSeparator()
+        m_file.addAction(self.act_settings)
+        m_file.addAction(self.act_quit)
+
+        m_view = mb.addMenu("View")
+        m_view.addAction(self.act_expand_all)
+        m_view.addAction(self.act_collapse_all)
+        m_view.addAction(self.act_view_refresh)
+
+        m_help = mb.addMenu("Help")
+        m_help.addAction(self.act_about)
+
+    def _build_statusbar(self) -> None:
+        sb = self.statusBar()
+        # req. 4 — cache root label (elided; tooltip = real path + rule), summary,
+        # last-scan time, state counts, hidden progress bar for SP-07's worker.
+        self.lbl_root = QLabel("cache root: not scanned yet")
+        sb.addWidget(self.lbl_root)
+        self.lbl_summary = QLabel("")
+        sb.addWidget(self.lbl_summary)
+
+        self.lbl_states = ClickableLabel("")
+        self.lbl_states.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.lbl_states.setToolTip("Show recorded problems for checked (or all) models")
+        self.lbl_states.clicked.connect(self._on_states_clicked)
+        sb.addPermanentWidget(self.lbl_states)
+
+        self.lbl_scanned = QLabel("")
+        sb.addPermanentWidget(self.lbl_scanned)
+
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setObjectName("progressBar")
+        self.progress_bar.setMaximumWidth(180)
+        self.progress_bar.setVisible(False)  # hidden until a worker runs (SP-07)
+        sb.addPermanentWidget(self.progress_bar)
+
+    # ------------------------------------------------------------------ #
+    # scanning seam (req. 8 — SP-07 swaps in the worker here)
+    # ------------------------------------------------------------------ #
+    def _start_scan(self):
+        """SP-07 replaces THIS body with ``ScanWorker`` start + progress wiring."""
+        return self._do_scan()
+
+    def _do_scan(self):
+        """Synchronous scan (current stand-in for the worker); never modal."""
+        app = QApplication.instance()
+        if app is not None:
+            app.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            # ``None`` root ⇒ discovery through config override → env → default,
+            # with the winning rule recorded on scan.source (req. 4 tooltip).
+            scan = scan_cache(None, self._config)
+        finally:
+            if app is not None:
+                app.restoreOverrideCursor()
+        self.apply_scan(scan)
+        return scan
+
+    # ------------------------------------------------------------------ #
+    # UI state refresh
+    # ------------------------------------------------------------------ #
+    def _on_model_data_changed(self, _top_left, _bottom_right, roles) -> None:
+        check_role = int(Qt.ItemDataRole.CheckStateRole)
+        if check_role in [int(r) for r in roles]:
+            self._update_action_states()
+            self._refresh_status_labels()
+
+    def _update_action_states(self) -> None:
+        """req. 5 — enabling driven by the *checked* models, not view selection."""
+        checked = self.checked_models()
+        has_checked = bool(checked)
+        any_incomplete = any(_is_incomplete_or_aborted(m) for m in checked)
+        self.act_redownload.setEnabled(any_incomplete)
+        for act in (self.act_move_hot, self.act_move_cold, self.act_move_elsewhere):
+            act.setEnabled(has_checked)
+        self.act_delete.setEnabled(has_checked)
+
+    def _refresh_status_labels(self) -> None:
+        scan = self._scan
+        if scan is None:
+            self.lbl_summary.setText("")
+            self.lbl_states.setText("")
+            self.lbl_scanned.setText("not scanned")
+            return
+
+        # state counts (req. 4 sketch "3 ✓ 1 ! 0 ✗"; unknown appended only when > 0)
+        counts = {s.value: 0 for s in CacheState}
+        for m in scan.models:
+            counts[getattr(m.state, "value", str(m.state))] += 1
+        parts = [
+            f"{counts['complete']} ✓",
+            f"{counts['partial']} !",
+            f"{counts['aborted']} ✗",
+        ]
+        if counts["unknown"]:
+            parts.append(f"{counts['unknown']} ?")
+        self.lbl_states.setText("  ".join(parts))
+
+        # summary: total models · checked · checked exclusive bytes (what delete reclaims)
+        stats = self._model.stats()
+        self.lbl_summary.setText(
+            f"{stats['total_models']} models · {stats['checked_count']} checked · "
+            f"{format_bytes(stats['checked_exclusive_bytes'])} checked"
+        )
+
+        # last scan time
+        if scan.scanned_at is not None:
+            local = scan.scanned_at.astimezone()
+            self.lbl_scanned.setText(f"scanned {local.strftime('%H:%M:%S')}")
+            self.lbl_scanned.setToolTip(scan.scanned_at.isoformat())
+        else:
+            self.lbl_scanned.setText("")
+
+        self._update_root_label()
+
+    def _update_root_label(self) -> None:
+        scan = self._scan
+        if scan is None or not scan.cache_root:
+            self.lbl_root.setText("cache root: not scanned yet")
+            self.lbl_root.setToolTip("")
+            return
+        full = str(scan.cache_root)
+        ro = bool(scan.read_only)
+        display = f"{full} (READ-ONLY)" if ro else full
+        fm = QFontMetrics(self.lbl_root.font())
+        elided = fm.elidedText(display, Qt.TextElideMode.ElideMiddle, ROOT_LABEL_MAX_WIDTH)
+        self.lbl_root.setText(elided)
+        lines = [f"Cache root: {scan.cache_root}"]
+        if scan.real_root and str(scan.real_root) != full:
+            lines.append(f"Real path: {scan.real_root}")
+        lines.append(f"Discovery rule: {scan.source or 'unknown'}")
+        if ro:
+            lines.append("WARNING: read-only mount — move/delete actions disabled.")
+        self.lbl_root.setToolTip("\n".join(lines))
+
+    def resizeEvent(self, event) -> None:  # keep the elision honest on resizes
+        super().resizeEvent(event)
+        self._update_root_label()
+
+    # ------------------------------------------------------------------ #
+    # search (req. 2)
+    # ------------------------------------------------------------------ #
+    def _apply_search_now(self) -> None:
+        self._proxy.set_search_text(self.edit_search.text())
+
+    # ------------------------------------------------------------------ #
+    # move-style toggle (req. 3)
+    # ------------------------------------------------------------------ #
+    def _sync_move_style_combo(self) -> None:
+        idx = 1 if self._config.default_move_style == MoveStyle.PRUNE else 0
+        self._updating_style_combo = True
+        try:
+            self.combo_move_style.setCurrentIndex(idx)
+        finally:
+            self._updating_style_combo = False
+
+    def _on_move_style_changed(self, index: int) -> None:
+        if getattr(self, "_updating_style_combo", False):
+            return
+        style = MoveStyle.PRUNE if index == 1 else MoveStyle.SYMLINK
+        if self._config.default_move_style != style:
+            self._config.default_move_style = style
+            self._persist(message="Move style saved.")
+
+    # ------------------------------------------------------------------ #
+    # action handlers — dialogs open, execution is stubbed until SP-08/SP-09
+    # ------------------------------------------------------------------ #
+    def _open_move(self, preset: str) -> None:
+        checked = self.checked_models()
+        if not checked:  # actions are disabled anyway; belt & braces
+            return
+        dlg = MoveDialog(checked, self._config, preset=preset, parent=self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self._on_move(dlg.build_request())
+
+    def _on_move(self, request) -> None:
+        """STUB (out of scope until SP-08): announce, emit, do nothing else."""
+        self.moveRequested.emit(request)
+        dest = request.dest_root if request is not None else "?"
+        style = getattr(getattr(request, "style", None), "value", "?")
+        self.statusBar().showMessage(
+            f"Move to {dest} ({style}): not implemented yet (SP-08)", 8000
+        )
+
+    def _on_delete_clicked(self) -> None:
+        checked = self.checked_models()
+        if not checked:
+            return
+        dlg = DeleteDialog(checked, parent=self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self._on_delete(dlg.build_request())
+
+    def _on_delete(self, request) -> None:
+        """STUB (out of scope until SP-09): the dialog deletes nothing itself."""
+        self.deleteRequested.emit(request)
+        n = len(getattr(request, "models", []) or [])
+        self.statusBar().showMessage(
+            f"Delete {n} model(s): not implemented yet (SP-09)", 8000
+        )
+
+    def _on_redownload(self) -> None:
+        """STUB until SP-09 wires ``huggingface_hub.snapshot_download``."""
+        ids = [m.repo_id for m in self.checked_models() if _is_incomplete_or_aborted(m)]
+        if not ids:
+            return
+        self.redownloadRequested.emit(ids)
+        self.statusBar().showMessage(
+            f"Redownload {len(ids)} model(s): not implemented yet (SP-09)", 8000
+        )
+
+    def _on_states_clicked(self) -> None:
+        self.show_problems()
+
+    # ------------------------------------------------------------------ #
+    # problems dialog (req. 14 + states-label affordance)
+    # ------------------------------------------------------------------ #
+    def make_problems_dialog(self) -> ProblemsDialog:
+        """Builder split from ``show_problems`` so tests never hit a modal loop.
+
+        Pool = checked models; when nothing is checked, every scanned model (the
+        label only matters once something is wrong somewhere).
+        """
+        pool = self.checked_models()
+        if not pool and self._scan is not None:
+            pool = list(self._scan.models)
+        return ProblemsDialog(pool, parent=self)
+
+    def show_problems(self) -> None:
+        self.make_problems_dialog().exec()
+
+    # ------------------------------------------------------------------ #
+    # menus: settings / import / export / reset (req. 6 + 7)
+    # ------------------------------------------------------------------ #
+    def _on_settings(self) -> None:
+        dlg = SettingsDialog(self._config, save_path=self._config_path, parent=self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self.apply_config()  # req. 7: changes → apply → rescan (tier labels change)
+
+    def _on_import_config(self) -> None:
+        from PySide6.QtWidgets import QFileDialog
+
+        path, _flt = QFileDialog.getOpenFileName(
+            self, "Import Configuration", "", "JSON (*.json);;All files (*)"
+        )
+        if not path:
+            return
+        try:
+            warnings = self._config.import_json(path)
+        except ValueError as exc:
+            self._show_error(str(exc))
+            return
+        self.statusBar().showMessage(" · ".join(warnings) or "Configuration imported.", 10000)
+        self.apply_config()
+
+    def _on_export_config(self) -> None:
+        from PySide6.QtWidgets import QFileDialog
+
+        path, _flt = QFileDialog.getSaveFileName(
+            self, "Export Configuration", "config.json", "JSON (*.json);;All files (*)"
+        )
+        if not path:
+            return
+        try:
+            self._config.export_json(path)
+        except OSError as exc:
+            self._show_error(f"Export failed:\n{exc}")
+            return
+        self.statusBar().showMessage(f"Configuration exported to {path}", 10000)
+
+    def _on_reset_defaults(self) -> None:
+        self._config.reset()
+        self._persist(message="Settings reset to defaults.")
+        self.apply_config()
+
+    # ------------------------------------------------------------------ #
+    # config persistence (req. 7) — geometry/state/widths live ONLY here
+    # ------------------------------------------------------------------ #
+    def _persist(self, message: str | None = None) -> bool:
+        try:
+            self._config.save(self._config_path)
+        except OSError as exc:
+            self.statusBar().showMessage(f"Could not save settings: {exc}", 10000)
+            return False
+        if message:
+            self.statusBar().showMessage(message, 5000)
+        return True
+
+    def closeEvent(self, event) -> None:
+        try:
+            self._config.window_geometry = _bytes_to_str(self.saveGeometry())
+            self._config.window_state = _bytes_to_str(self.saveState())
+            self._config.column_widths = [
+                max(0, int(self._tree.columnWidth(i))) for i in range(COLUMN_COUNT)
+            ]
+        except Exception as exc:  # pragma: no cover - defensive; keeps close alive
+            self.statusBar().showMessage(f"Could not capture window state: {exc}", 8000)
+            super().closeEvent(event)
+            return
+        try:
+            self._config.save(self._config_path)
+        except OSError as exc:
+            # req. 7: non-fatal message box, routed for test override (risk note)
+            self._show_error(f"Settings could not be saved:\n{exc}")
+        super().closeEvent(event)
+
+    def _restore_window_state(self) -> None:
+        try:
+            if self._config.window_geometry:
+                qba = QByteArray.fromBase64(str(self._config.window_geometry).encode("ascii"))
+                if not qba.isEmpty():
+                    self.restoreGeometry(qba)
+            if self._config.window_state:
+                qba = QByteArray.fromBase64(str(self._config.window_state).encode("ascii"))
+                if not qba.isEmpty():
+                    self.restoreState(qba)
+        except Exception as exc:  # corrupt/foreign blob → ignore, say so once
+            self.statusBar().showMessage(f"Ignoring saved window state: {exc}", 8000)
+
+    def _apply_saved_column_widths(self) -> None:
+        widths = list(self._config.column_widths or [])
+        header = self._tree.header()
+        if any(w > 0 for w in widths):
+            header.setStretchLastSection(False)
+            for i, w in enumerate(widths[:COLUMN_COUNT]):
+                if w > 0:
+                    self._tree.setColumnWidth(i, int(w))
+        else:
+            header.setStretchLastSection(True)
+
+    def _show_error(self, text: str) -> None:
+        """Overridable (risk note): no unconditional modal boxes on test paths."""
+        QMessageBox.critical(self, "HF Cache Analyst", text)
+
+    # ------------------------------------------------------------------ #
+    # delete-button red accent (req. 5) — buttons exist only after polish,
+    # so style lazily here and retry from showEvent
+    # ------------------------------------------------------------------ #
+    def _style_delete_button(self) -> bool:
+        btn = self._tb_main.widgetForAction(self.act_delete)
+        if btn is None:
+            return False
+        pal = btn.palette()
+        pal.setColor(QPalette.ColorRole.ButtonText, QColor(RED))
+        btn.setPalette(pal)
+        btn.setStyleSheet(f"QToolButton {{ color: {RED}; font-weight: bold; }}")
+        return True
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._style_delete_button()
+
+
+# --------------------------------------------------------------------------- #
+# module helpers
+# --------------------------------------------------------------------------- #
+def _is_incomplete_or_aborted(m: ModelEntry) -> bool:
+    """req. 5 predicate — tolerant of raw-string states from hand-built scans."""
+    value = getattr(m.state, "value", m.state)
+    return value in (CacheState.PARTIAL.value, CacheState.ABORTED.value)
+
+
+def _bytes_to_str(qba: QByteArray | None) -> str | None:
+    """QByteArray → base64 ``str`` for persistence; ``None`` when empty."""
+    if qba is None or qba.isEmpty():
+        return None
+    return bytes(qba.toBase64()).decode("ascii")
+
+
+# --- SP-07: worker infrastructure plugs into MainWindow._start_scan ---------

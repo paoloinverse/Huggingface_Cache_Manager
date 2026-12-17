@@ -6,7 +6,7 @@
 | **Milestones** | M5 |
 | **Depends on** | SP-05 |
 | **Blocks** | SP-07 … SP-10 |
-| **Status** | ☐ Not started |
+| **Status** | ✅ Done (2026-12-17) — see tracking.md LOG |
 
 ## Goal
 Assemble the real application window: tree view + toolbar + filter + status bar + menus, the Settings dialog (Hot/Cold paths), the move/delete dialog shells, config autoload/persistence, and `main.py`. Scanning runs synchronously here (the worker thread arrives in SP-07) but behind a `run_scan()` seam so SP-07 can swap it.
